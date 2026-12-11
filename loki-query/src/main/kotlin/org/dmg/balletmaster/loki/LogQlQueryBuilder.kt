@@ -73,7 +73,7 @@ object LogQlQueryBuilder {
         val filters = mutableListOf<String>()
 
         if (scope == LogScope.SDK_ONLY) {
-            filters += "(logger_name =~ \"^org\\\\.dmg\\\\.balletmaster(\\\\..*)?$\" or logger =~ \"^org\\\\.dmg\\\\.balletmaster(\\\\..*)?$\")"
+            filters += "(logger_name =~ \"^org\\\\.dmg\\\\.balletmaster(\\\\..*)?$\" or logger =~ \"^org\\\\.dmg\\\\.balletmaster(\\\\..*)?$\" or loggerName =~ \"^org\\\\.dmg\\\\.balletmaster(\\\\..*)?$\")"
         }
 
         filters += "(ballet_operationId = \"$escapedOpId\" or mdc_ballet_operationId = \"$escapedOpId\" or operationId = \"$escapedOpId\")"

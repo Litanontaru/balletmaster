@@ -157,6 +157,20 @@
             <properties>
                 <balletmaster.requireRealLoki>true</balletmaster.requireRealLoki>
             </properties>
+            <build>
+                <pluginManagement>
+                    <plugins>
+                        <plugin>
+                            <artifactId>maven-surefire-plugin</artifactId>
+                            <configuration>
+                                <systemPropertyVariables>
+                                    <balletmaster.requireRealLoki>${balletmaster.requireRealLoki}</balletmaster.requireRealLoki>
+                                </systemPropertyVariables>
+                            </configuration>
+                        </plugin>
+                    </plugins>
+                </pluginManagement>
+            </build>
         </profile>
     </profiles>
 

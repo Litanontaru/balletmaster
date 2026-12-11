@@ -27,6 +27,7 @@ class LokiRealQueryIntegrationTest {
         val uniqueSuffix = System.currentTimeMillis()
         val targetOpId = "ord-target-$uniqueSuffix"
         val distractorOpId = "ord-target-${uniqueSuffix}00" // Substring matches "ord-target-$uniqueSuffix"
+        assertTrue(distractorOpId.startsWith(targetOpId), "Distractor operationId must share prefix with targetOpId")
 
         val now = Instant.now()
         val baseTsNs = (now.toEpochMilli() - 10_000) * 1_000_000L
@@ -43,9 +44,10 @@ class LokiRealQueryIntegrationTest {
             baseTsNs + 40_000_000L to """{"timestamp":"${now.minusSeconds(6)}","logger_name":"org.dmg.balletmaster.step","level":"INFO","message":"chain.stopped","ballet_operation":"orderFlow","ballet_operationId":"$distractorOpId","ballet_attempt":0,"ballet_suffix":"","ballet_step":"CHARGE_CARD","outcome":"STATE","status":"BLOCKED","durationMs":25}"""
         )
 
-        // 3. Prepare application host log (non-SDK logger) carrying correlated targetOpId in MDC
+        // 3. Prepare application host logs (non-SDK logger) carrying standard Balletmaster MDC key `ballet.operationId`
         val hostAppLines = listOf(
-            baseTsNs + 50_000_000L to """{"timestamp":"${now.minusSeconds(5)}","logger_name":"com.example.orders.PaymentClient","level":"WARN","message":"Payment gateway rejected card limit","mdc":{"operationId":"$targetOpId","userId":"usr-999"}}"""
+            baseTsNs + 50_000_000L to """{"timestamp":"${now.minusSeconds(5)}","logger_name":"com.example.orders.PaymentClient","level":"WARN","message":"Payment gateway rejected card limit","mdc":{"ballet.operationId":"$targetOpId","userId":"usr-999"}}""",
+            baseTsNs + 55_000_000L to """{"timestamp":"${now.minusSeconds(4)}","logger_name":"com.example.orders.PaymentClient","level":"WARN","message":"Distractor payment warning","mdc":{"ballet.operationId":"$distractorOpId","userId":"usr-888"}}"""
         )
 
         // Push all to real Loki
@@ -70,6 +72,7 @@ class LokiRealQueryIntegrationTest {
         assertEquals(2, sdkResult.observations.size, "Expected exactly 2 target events, got ${sdkResult.observations.map { it.rawLine }}")
         assertTrue(sdkResult.observations.all { it.correlation?.operationId == targetOpId })
         assertFalse(sdkResult.observations.any { it.correlation?.operationId == distractorOpId })
+        assertFalse(sdkResult.observations.any { it.logger == "com.example.orders.PaymentClient" })
 
         // Validate observation fields normalized from real Loki response
         val exObs = sdkResult.observations.first { it.event == "step.exception" }
@@ -102,10 +105,14 @@ class LokiRealQueryIntegrationTest {
 
         assertEquals(Completeness.COMPLETE, correlatedResult.completeness)
         assertEquals(3, correlatedResult.observations.size)
-        assertTrue(correlatedResult.observations.any { it.logger == "com.example.orders.PaymentClient" })
+        assertTrue(correlatedResult.observations.all { it.correlation?.operationId == targetOpId })
+        val appObs = correlatedResult.observations.firstOrNull { it.logger == "com.example.orders.PaymentClient" }
+        assertNotNull(appObs, "Expected correlated host application log for targetOpId")
+        assertEquals("usr-999", appObs!!.attributes["userId"])
         assertFalse(correlatedResult.observations.any { it.correlation?.operationId == distractorOpId })
+        assertFalse(correlatedResult.observations.any { it.attributes["userId"] == "usr-888" })
 
-        // 6. Query distractor operation directly and verify its isolation
+        // 6. Query distractor operation directly and verify its isolation (both SDK_ONLY and ALL_CORRELATED)
         val distractorQuery = LogQlQueryBuilder.build(app, env, distractorOpId, scope = LogScope.SDK_ONLY)
         val distractorResult = RealLokiTestCluster.waitForQuery(
             client = client,
@@ -118,5 +125,20 @@ class LokiRealQueryIntegrationTest {
         assertEquals(2, distractorResult.observations.size)
         assertTrue(distractorResult.observations.all { it.correlation?.operationId == distractorOpId })
         assertFalse(distractorResult.observations.any { it.correlation?.operationId == targetOpId })
+        assertFalse(distractorResult.observations.any { it.logger == "com.example.orders.PaymentClient" })
+
+        val distractorCorrelatedQuery = LogQlQueryBuilder.build(app, env, distractorOpId, scope = LogScope.ALL_CORRELATED)
+        val distractorCorrelatedResult = RealLokiTestCluster.waitForQuery(
+            client = client,
+            query = distractorCorrelatedQuery,
+            start = windowStart,
+            end = windowEnd,
+            expectedMinEntries = 3
+        )
+
+        assertEquals(3, distractorCorrelatedResult.observations.size)
+        assertTrue(distractorCorrelatedResult.observations.all { it.correlation?.operationId == distractorOpId })
+        assertTrue(distractorCorrelatedResult.observations.any { it.logger == "com.example.orders.PaymentClient" && it.attributes["userId"] == "usr-888" })
+        assertFalse(distractorCorrelatedResult.observations.any { it.correlation?.operationId == targetOpId })
     }
 }

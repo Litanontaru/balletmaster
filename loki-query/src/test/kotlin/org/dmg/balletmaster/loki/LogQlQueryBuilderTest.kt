@@ -23,7 +23,9 @@ class LogQlQueryBuilderTest {
         assertTrue(logQl.contains("|= \"ord-99\""))
         assertTrue(logQl.contains("| json"))
         assertTrue(logQl.contains("logger_name =~ \"^org\\\\.dmg\\\\.balletmaster(\\\\..*)?$\""))
+        assertTrue(logQl.contains("loggerName =~ \"^org\\\\.dmg\\\\.balletmaster(\\\\..*)?$\""))
         assertTrue(logQl.contains("ballet_operationId = \"ord-99\""))
+        assertTrue(logQl.contains("mdc_ballet_operationId = \"ord-99\""))
     }
 
     @Test
@@ -49,6 +51,8 @@ class LogQlQueryBuilderTest {
         assertTrue(logQl.contains("ballet_step = \"VALIDATE_CREDENTIALS\""))
         assertTrue(logQl.contains("ballet_attempt = 1"))
         assertTrue(logQl.contains("level = \"WARN\""))
+        assertTrue(logQl.contains("mdc_ballet_operationId = \"usr-123\""))
+        assertTrue(!logQl.contains("mdc_operationId"))
     }
 
     @Test
