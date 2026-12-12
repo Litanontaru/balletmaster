@@ -11,6 +11,7 @@ import com.sun.net.httpserver.HttpServer
 import org.dmg.balletmaster.BalletMaster
 import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.context.CallContextManager
+import org.dmg.balletmaster.context.LeasePolicy
 import org.dmg.balletmaster.loki.LokiClientConfig
 import org.dmg.balletmaster.loki.LokiLogParser
 import org.dmg.balletmaster.loki.LokiOperationObservationSource
@@ -32,6 +33,7 @@ import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Full pipeline verification:
@@ -168,7 +170,8 @@ class InvestigationEndToEndTest {
     fun endToEndDiagnosesLeaseRaceAndContentionFromRealCoreLogs() {
         val store = InMemoryStore()
         val ccm = CallContextManager()
-        val bm = BalletMaster(store, ccm)
+        val nowClock = AtomicLong(10_000L)
+        val bm = BalletMaster(store, ccm, clock = nowClock::get)
 
         val w1Entered = CountDownLatch(1)
         val w1Release = CountDownLatch(1)
@@ -178,7 +181,7 @@ class InvestigationEndToEndTest {
         val w1 = Thread {
             try {
                 ccm.store("payFlow", "pay-race-1", isReplay = false, attempt = 0)
-                bm.start().step(Steps.CAPTURE_PAYMENT).lease(40L).map { _, _ ->
+                bm.start().step(Steps.CAPTURE_PAYMENT).lease(LeasePolicy.MIN_LEASE).map { _, _ ->
                     w1Entered.countDown()
                     assertTrue(w1Release.await(5, TimeUnit.SECONDS))
                     "w1"
@@ -189,12 +192,12 @@ class InvestigationEndToEndTest {
         }
         w1.start()
         assertTrue(w1Entered.await(5, TimeUnit.SECONDS))
-        Thread.sleep(70)
+        nowClock.set(10_000L + LeasePolicy.MIN_LEASE + 1L)
 
         val w2 = Thread {
             try {
                 ccm.store("payFlow", "pay-race-1", isReplay = false, attempt = 0)
-                bm.start().step(Steps.CAPTURE_PAYMENT).lease(1000L).map { _, _ ->
+                bm.start().step(Steps.CAPTURE_PAYMENT).lease(5_000L).map { _, _ ->
                     w2Entered.countDown()
                     assertTrue(w2Release.await(5, TimeUnit.SECONDS))
                     "w2"
@@ -209,9 +212,15 @@ class InvestigationEndToEndTest {
         w1Release.countDown()
         w1.join(5000)
 
+        val probeClock = AtomicLong(nowClock.get())
+        val w3Bm = BalletMaster(
+            store,
+            ccm,
+            clock = { probeClock.getAndUpdate { t -> minOf(t + 500L, 15_000L) } }
+        )
         try {
             ccm.store("payFlow", "pay-race-1", isReplay = false, attempt = 0)
-            val blocked = bm.start().step(Steps.CAPTURE_PAYMENT).lease(20L).map { _, _ -> "w3" }.execute()
+            val blocked = w3Bm.start().step(Steps.CAPTURE_PAYMENT).lease(LeasePolicy.MIN_LEASE).map { _, _ -> "w3" }.execute()
             assertTrue(blocked.isState)
         } finally {
             ccm.clear()

@@ -1,6 +1,7 @@
 package org.dmg.balletmaster
 
 import org.dmg.balletmaster.context.InternalContext
+import org.dmg.balletmaster.context.LeasePolicy
 import org.dmg.balletmaster.context.StoreAccessException
 import org.dmg.balletmaster.context.TechStatus.SKIP
 import org.dmg.balletmaster.logging.BalletMdc
@@ -23,10 +24,13 @@ class Step<T : Any> private constructor(
 
     /**
      * Sets the lease duration (in milliseconds) for the current step only;
-     * subsequent steps use the default lease unless configured explicitly.
+     * subsequent steps use [LeasePolicy.DEFAULT_LEASE] unless configured explicitly.
+     *
+     * The value must be at least [LeasePolicy.MIN_LEASE] ms and must not overflow
+     * `leaseUntil` timestamp calculation.
      */
     infix fun lease(lease: Long): Step<T> = next {
-        require(lease > 0) { "Lease must be positive, got $lease" }
+        LeasePolicy.validateLease(lease)
         steps.lastOrNull()?.lease = lease
     }
 

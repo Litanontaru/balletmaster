@@ -1,8 +1,10 @@
 package org.dmg.balletmaster
 
 import org.dmg.balletmaster.context.CallContextManager
+import org.dmg.balletmaster.context.LeasePolicy
 import org.dmg.balletmaster.context.TechStatus
 import org.dmg.balletmaster.store.InMemoryStore
+import org.dmg.balletmaster.store.Store
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -10,6 +12,7 @@ import org.junit.jupiter.api.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class LeaseTest {
@@ -19,31 +22,58 @@ class LeaseTest {
         STEP_B
     }
 
+    private class CountingStore(private val delegate: Store = InMemoryStore()) : Store {
+        val getCalls = AtomicInteger(0)
+        val setCalls = AtomicInteger(0)
+        val incCalls = AtomicInteger(0)
+
+        override fun <T : Any> get(key: String): Result<T?> {
+            getCalls.incrementAndGet()
+            return delegate.get(key)
+        }
+
+        override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> {
+            setCalls.incrementAndGet()
+            return delegate.set(key, valueChange)
+        }
+
+        override fun set(key: String, value: Any?): Result<Boolean> {
+            setCalls.incrementAndGet()
+            return delegate.set(key, value)
+        }
+
+        override fun inc(key: String): Result<Boolean> {
+            incCalls.incrementAndGet()
+            return delegate.inc(key)
+        }
+
+        fun totalCalls(): Int = getCalls.get() + setCalls.get() + incCalls.get()
+    }
+
     @Test
     fun stepLeaseAppliesPerStepWithoutLeakingToNextStep() {
         val callContextManager = CallContextManager()
         val store = InMemoryStore()
-        val balletMaster = BalletMaster(store, callContextManager)
+        val now = AtomicLong(10_000L)
+        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
 
         callContextManager.store("leaseOp", "1", false, 0)
 
-        var stepARemainingLease = 0L
-        var stepBRemainingLease = 0L
+        var stepALeaseUntil = 0L
+        var stepBLeaseUntil = 0L
 
         val result = balletMaster
             .start()
             .step(Steps.STEP_A)
-            .lease(100L)
+            .lease(5_000L)
             .map { _, _ ->
-                val leaseUntil = store.get<Long>("leaseOp:1:0::STEP_A:timeout").getOrThrow()!!
-                stepARemainingLease = leaseUntil - System.currentTimeMillis()
+                stepALeaseUntil = store.get<Long>("leaseOp:1:0::STEP_A:timeout").getOrThrow()!!
                 "A-done"
             }
             .checkPoint()
             .step(Steps.STEP_B)
             .map { _, input ->
-                val leaseUntil = store.get<Long>("leaseOp:1:0::STEP_B:timeout").getOrThrow()!!
-                stepBRemainingLease = leaseUntil - System.currentTimeMillis()
+                stepBLeaseUntil = store.get<Long>("leaseOp:1:0::STEP_B:timeout").getOrThrow()!!
                 "$input->B-done"
             }
             .checkPoint()
@@ -53,21 +83,21 @@ class LeaseTest {
 
         assertTrue(result.isSuccess)
         assertEquals(Try.success("A-done->B-done"), result)
-        assertTrue(stepARemainingLease in 1..100, "Expected STEP_A lease ~100ms, got $stepARemainingLease")
-        assertTrue(stepBRemainingLease > 500, "Expected STEP_B default lease ~1000ms, got $stepBRemainingLease")
+        assertEquals(10_000L + 5_000L, stepALeaseUntil)
+        assertEquals(10_000L + LeasePolicy.DEFAULT_LEASE, stepBLeaseUntil)
     }
 
     @Test
-    fun shortLeaseOnStepATimeoutDoesNotLeakIntoStepBContention() {
+    fun overriddenLeaseOnStepADoesNotLeakIntoStepBContention() {
         val callContextManager = CallContextManager()
         val store = InMemoryStore()
-        val balletMaster = BalletMaster(store, callContextManager)
+        val now = AtomicLong(10_000L)
+        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
 
         val stepBEntered = CountDownLatch(1)
         val releaseStepB = CountDownLatch(1)
         val stepBExecutions = AtomicInteger(0)
         val worker1Result = AtomicReference<Try<String>>()
-        val worker2Result = AtomicReference<Try<String>>()
 
         val worker1 = Thread {
             try {
@@ -75,7 +105,7 @@ class LeaseTest {
                 val result = balletMaster
                     .start()
                     .step(Steps.STEP_A)
-                    .lease(40L)
+                    .lease(5_000L)
                     .map { _, _ -> "A-done" }
                     .checkPoint()
                     .step(Steps.STEP_B)
@@ -96,32 +126,99 @@ class LeaseTest {
 
         assertTrue(stepBEntered.await(5, TimeUnit.SECONDS))
 
-        // Wait longer than STEP_A's 40ms lease, while well within STEP_B's default 1000ms lease
-        Thread.sleep(70)
+        // STEP_B must use DEFAULT_LEASE (1000ms -> 11_000L), NOT STEP_A's 5000ms (15_000L).
+        // Advancing past 11_000L (still well below 15_000L) allows worker2 to take over STEP_B.
+        now.set(10_000L + LeasePolicy.DEFAULT_LEASE + 1L)
 
-        val worker2 = Thread {
+        callContextManager.store("leaseOp", "2", isReplay = false, attempt = 0)
+        val worker2Result = try {
+            balletMaster
+                .start()
+                .step(Steps.STEP_B)
+                .lease(LeasePolicy.MIN_LEASE)
+                .map { _, _ ->
+                    stepBExecutions.incrementAndGet()
+                    "B-taken-over"
+                }
+                .execute()
+        } finally {
+            callContextManager.clear()
+        }
+
+        assertEquals(Try.success("B-taken-over"), worker2Result)
+        assertEquals(2, stepBExecutions.get())
+
+        releaseStepB.countDown()
+        worker1.join(5000)
+
+        assertEquals(Try.success("A-done->B-done"), worker1Result.get())
+    }
+
+    @Test
+    fun activeLeaseBlocksConcurrentWorkerUntilDeadlineExpires() {
+        val callContextManager = CallContextManager()
+        val store = InMemoryStore()
+        val now = AtomicLong(10_000L)
+        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
+
+        val stepBEntered = CountDownLatch(1)
+        val releaseStepB = CountDownLatch(1)
+        val stepBExecutions = AtomicInteger(0)
+        val worker1Result = AtomicReference<Try<String>>()
+
+        val worker1 = Thread {
             try {
-                callContextManager.store("leaseOp", "2", isReplay = false, attempt = 0)
+                callContextManager.store("leaseOp", "2b", isReplay = false, attempt = 0)
                 val result = balletMaster
                     .start()
+                    .step(Steps.STEP_A)
+                    .lease(LeasePolicy.MIN_LEASE)
+                    .map { _, _ -> "A-done" }
+                    .checkPoint()
                     .step(Steps.STEP_B)
-                    .lease(40L)
-                    .map { _, _ ->
+                    .lease(5_000L)
+                    .map { _, input ->
                         stepBExecutions.incrementAndGet()
-                        "B-stolen"
+                        stepBEntered.countDown()
+                        assertTrue(releaseStepB.await(5, TimeUnit.SECONDS))
+                        "$input->B-done"
                     }
                     .checkPoint()
                     .execute()
-                worker2Result.set(result)
+                worker1Result.set(result)
             } finally {
                 callContextManager.clear()
             }
         }
-        worker2.start()
-        worker2.join(5000)
+        worker1.start()
 
-        // STEP_B must still have its 1000ms default lease, so worker2 is blocked rather than stealing at 70ms
-        assertEquals(Try.state<String>(TechStatus.BLOCKED), worker2Result.get())
+        assertTrue(stepBEntered.await(5, TimeUnit.SECONDS))
+
+        // Worker 2 probes STEP_B while Worker 1's 5000ms lease (until 15_000L) is still active.
+        // Advancing worker 2's clock from 11_001L past its own 1000ms deadline (12_001L) while staying < 15_000L.
+        val probeClock = AtomicLong(11_001L)
+        val probeBalletMaster = BalletMaster(
+            store,
+            callContextManager,
+            clock = { probeClock.getAndUpdate { t -> minOf(t + 500L, 14_000L) } }
+        )
+
+        callContextManager.store("leaseOp", "2b", isReplay = false, attempt = 0)
+        val worker2Result = try {
+            probeBalletMaster
+                .start()
+                .step(Steps.STEP_B)
+                .lease(LeasePolicy.MIN_LEASE)
+                .map { _, _ ->
+                    stepBExecutions.incrementAndGet()
+                    "B-stolen"
+                }
+                .execute()
+        } finally {
+            callContextManager.clear()
+        }
+
+        assertEquals(Try.state<String>(TechStatus.BLOCKED), worker2Result)
         assertEquals(1, stepBExecutions.get())
 
         releaseStepB.countDown()
@@ -131,10 +228,11 @@ class LeaseTest {
     }
 
     @Test
-    fun shortLeaseAllowsTakeoverWhenThatStepStalls() {
+    fun expiredLeaseAllowsTakeoverWhenThatStepStalls() {
         val callContextManager = CallContextManager()
         val store = InMemoryStore()
-        val balletMaster = BalletMaster(store, callContextManager)
+        val now = AtomicLong(10_000L)
+        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
 
         val stepAEntered = CountDownLatch(1)
         val releaseWorker1 = CountDownLatch(1)
@@ -147,7 +245,7 @@ class LeaseTest {
                 val result = balletMaster
                     .start()
                     .step(Steps.STEP_A)
-                    .lease(40L)
+                    .lease(LeasePolicy.MIN_LEASE)
                     .map { _, _ ->
                         executions.incrementAndGet()
                         stepAEntered.countDown()
@@ -164,19 +262,22 @@ class LeaseTest {
         worker1.start()
 
         assertTrue(stepAEntered.await(5, TimeUnit.SECONDS))
-        Thread.sleep(60)
+        now.set(10_000L + LeasePolicy.MIN_LEASE + 1L)
 
         callContextManager.store("leaseOp", "3", isReplay = false, attempt = 0)
-        val worker2Result = balletMaster
-            .start()
-            .step(Steps.STEP_A)
-            .lease(500L)
-            .map { _, _ ->
-                executions.incrementAndGet()
-                "from-worker2"
-            }
-            .execute()
-        callContextManager.clear()
+        val worker2Result = try {
+            balletMaster
+                .start()
+                .step(Steps.STEP_A)
+                .lease(2_000L)
+                .map { _, _ ->
+                    executions.incrementAndGet()
+                    "from-worker2"
+                }
+                .execute()
+        } finally {
+            callContextManager.clear()
+        }
 
         assertEquals(Try.success("from-worker2"), worker2Result)
         assertEquals(2, executions.get())
@@ -187,14 +288,119 @@ class LeaseTest {
     }
 
     @Test
-    fun nonPositiveLeaseIsRejected() {
-        val balletMaster = BalletMaster(InMemoryStore(), CallContextManager())
+    fun minLeaseAndDefaultLeaseAreAccepted() {
+        val callContextManager = CallContextManager()
+        val store = InMemoryStore()
+        val now = AtomicLong(20_000L)
+        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
+
+        callContextManager.store("leaseOp", "valid-boundaries", false, 0)
+        try {
+            var observedMinLeaseUntil = 0L
+            var observedDefaultLeaseUntil = 0L
+
+            val result = balletMaster
+                .start()
+                .step(Steps.STEP_A)
+                .lease(LeasePolicy.MIN_LEASE)
+                .map { _, _ ->
+                    observedMinLeaseUntil = store.get<Long>("leaseOp:valid-boundaries:0::STEP_A:timeout").getOrThrow()!!
+                    "min-ok"
+                }
+                .checkPoint()
+                .step(Steps.STEP_B)
+                .lease(LeasePolicy.DEFAULT_LEASE)
+                .map { _, input ->
+                    observedDefaultLeaseUntil = store.get<Long>("leaseOp:valid-boundaries:0::STEP_B:timeout").getOrThrow()!!
+                    "$input->default-ok"
+                }
+                .execute()
+
+            assertEquals(Try.success("min-ok->default-ok"), result)
+            assertEquals(20_000L + LeasePolicy.MIN_LEASE, observedMinLeaseUntil)
+            assertEquals(20_000L + LeasePolicy.DEFAULT_LEASE, observedDefaultLeaseUntil)
+        } finally {
+            callContextManager.clear()
+        }
+    }
+
+    @Test
+    fun leaseBelowMinIsRejectedBeforeStoreAccess() {
+        val store = CountingStore()
+        val callContextManager = CallContextManager()
+        val balletMaster = BalletMaster(store, callContextManager)
+
+        val invalidLeases = listOf(
+            Long.MIN_VALUE,
+            -10L,
+            0L,
+            1L,
+            500L,
+            LeasePolicy.MIN_LEASE - 1L
+        )
+
+        for (invalidLease in invalidLeases) {
+            val ex = assertThrows(IllegalArgumentException::class.java) {
+                balletMaster.start().step(Steps.STEP_A).lease(invalidLease)
+            }
+            assertTrue(
+                ex.message!!.contains(LeasePolicy.MIN_LEASE.toString()),
+                "Exception message should mention MIN_LEASE (${LeasePolicy.MIN_LEASE}), got: ${ex.message}"
+            )
+        }
+
+        assertEquals(0, store.totalCalls(), "No Store operations must be executed for invalid lease")
+    }
+
+    @Test
+    fun tooLargeLeaseIsRejectedWithoutOverflowBeforeStoreAccess() {
+        val store = CountingStore()
+        val callContextManager = CallContextManager()
+        val balletMaster = BalletMaster(store, callContextManager)
 
         assertThrows(IllegalArgumentException::class.java) {
-            balletMaster.start().step(Steps.STEP_A).lease(0L)
+            balletMaster.start().step(Steps.STEP_A).lease(Long.MAX_VALUE)
         }
         assertThrows(IllegalArgumentException::class.java) {
-            balletMaster.start().step(Steps.STEP_A).lease(-10L)
+            balletMaster.start().step(Steps.STEP_A).lease(Long.MAX_VALUE - 100L)
+        }
+
+        // Also verify overflow when clock is near Long.MAX_VALUE with a valid MIN_LEASE
+        val nearMaxClock = AtomicLong(Long.MAX_VALUE - 500L)
+        val nearMaxBalletMaster = BalletMaster(store, callContextManager, clock = nearMaxClock::get)
+
+        callContextManager.store("leaseOp", "overflow-1", false, 0)
+        try {
+            assertThrows(IllegalArgumentException::class.java) {
+                nearMaxBalletMaster
+                    .start()
+                    .step(Steps.STEP_A)
+                    .lease(LeasePolicy.MIN_LEASE)
+                    .map { _, _ -> "never" }
+                    .execute()
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                nearMaxBalletMaster
+                    .start()
+                    .step(Steps.STEP_A)
+                    .map { _, _ -> "never" }
+                    .execute()
+            }
+        } finally {
+            callContextManager.clear()
+        }
+
+        assertEquals(0, store.totalCalls(), "No Store operations must be executed when leaseUntil would overflow")
+
+        // Verify largest non-overflowing value strictly below Long.MAX_VALUE succeeds without wraparound
+        val safeMaxLease = Long.MAX_VALUE - 10_001L
+        val computed = LeasePolicy.computeLeaseUntil(now = 10_000L, lease = safeMaxLease)
+        assertEquals(Long.MAX_VALUE - 1L, computed)
+        assertTrue(computed > 10_000L)
+
+        // Exact Long.MAX_VALUE boundary (un-expirable lock) is also rejected
+        assertThrows(IllegalArgumentException::class.java) {
+            LeasePolicy.computeLeaseUntil(now = 10_000L, lease = Long.MAX_VALUE - 10_000L)
         }
     }
 }

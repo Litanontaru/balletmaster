@@ -8,6 +8,7 @@ import ch.qos.logback.core.AppenderBase
 import org.dmg.balletmaster.context.CallContext
 import org.dmg.balletmaster.context.CallContextManager
 import org.dmg.balletmaster.context.ContextImpl
+import org.dmg.balletmaster.context.LeasePolicy
 import org.dmg.balletmaster.logging.BalletLoggers
 import org.dmg.balletmaster.logging.BalletMdc
 import org.dmg.balletmaster.logging.debugEvent
@@ -36,6 +37,7 @@ import org.slf4j.MDC
 import org.slf4j.spi.MDCAdapter
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class LoggingTest {
 
@@ -409,18 +411,15 @@ class LoggingTest {
     fun lockContentionBlockedStolenAndStaleUnlockAreLogged() {
         val store = InMemoryStore()
         val call = CallContext("lockLogOp", "1", isReplay = false, attempt = 0)
+        val now = AtomicLong(10_000L)
 
-        val staleCtx = ContextImpl(store, { call }, {}).apply {
+        val staleCtx = ContextImpl(store, { call }, {}, clock = now::get).apply {
             setStep(Steps.STEP_A)
-            setLease(50L)
+            setLease(LeasePolicy.MIN_LEASE)
         }
-        val newCtx = ContextImpl(store, { call }, {}).apply {
+        val newCtx = ContextImpl(store, { call }, {}, clock = now::get).apply {
             setStep(Steps.STEP_A)
-            setLease(1000L)
-        }
-        val probeCtx = ContextImpl(store, { call }, {}).apply {
-            setStep(Steps.STEP_A)
-            setLease(20L)
+            setLease(5_000L)
         }
 
         val staleEntered = CountDownLatch(1)
@@ -439,9 +438,7 @@ class LoggingTest {
         assertTrue(staleEntered.await(5, TimeUnit.SECONDS))
 
         val staleLease = store.get<Long>("lockLogOp:1:0::STEP_A:timeout").getOrThrow()!!
-        while (System.currentTimeMillis() <= staleLease) {
-            Thread.sleep(5)
-        }
+        now.set(staleLease + 1L)
 
         val newThread = Thread {
             newCtx.execute {
@@ -456,6 +453,17 @@ class LoggingTest {
         releaseStale.countDown()
         staleThread.join(5000)
 
+        val newLease = store.get<Long>("lockLogOp:1:0::STEP_A:timeout").getOrThrow()!!
+        val probeClock = AtomicLong(now.get())
+        val probeCtx = ContextImpl(
+            store,
+            { call },
+            {},
+            clock = { probeClock.getAndUpdate { t -> minOf(t + 500L, newLease - 100L) } }
+        ).apply {
+            setStep(Steps.STEP_A)
+            setLease(LeasePolicy.MIN_LEASE)
+        }
         probeCtx.execute { Try.success("blocked") }
 
         releaseNew.countDown()
@@ -1237,10 +1245,11 @@ class LoggingTest {
         val lockCall = CallContext("infoOp", "lock-1", isReplay = false, attempt = 0)
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
+        val holderClock = AtomicLong(10_000L)
         val holder = Thread {
-            ContextImpl(store, { lockCall }, {}).apply {
+            ContextImpl(store, { lockCall }, {}, clock = holderClock::get).apply {
                 setStep(Steps.STEP_A)
-                setLease(1000L)
+                setLease(5_000L)
             }.execute {
                 entered.countDown()
                 assertTrue(release.await(5, TimeUnit.SECONDS))
@@ -1250,10 +1259,16 @@ class LoggingTest {
         holder.start()
         assertTrue(entered.await(5, TimeUnit.SECONDS))
         try {
+            val probeClock = AtomicLong(10_000L)
+            val probeBalletMaster = BalletMaster(
+                store,
+                callContextManager,
+                clock = { probeClock.getAndUpdate { t -> minOf(t + 500L, 14_000L) } }
+            )
             callContextManager.store("infoOp", "lock-1", isReplay = false, attempt = 0)
-            val blockedRes = balletMaster.start()
+            val blockedRes = probeBalletMaster.start()
                 .step(Steps.STEP_A)
-                .lease(20L)
+                .lease(LeasePolicy.MIN_LEASE)
                 .map { _, _ -> "blocked" }
                 .execute()
             assertTrue(blockedRes.isState)

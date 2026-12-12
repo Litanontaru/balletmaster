@@ -11,6 +11,7 @@ import com.sun.net.httpserver.HttpServer
 import org.dmg.balletmaster.BalletMaster
 import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.context.CallContextManager
+import org.dmg.balletmaster.context.LeasePolicy
 import org.dmg.balletmaster.store.InMemoryStore
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.*
@@ -24,6 +25,7 @@ import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class LokiRoundTripIntegrationTest {
 
@@ -176,7 +178,8 @@ class LokiRoundTripIntegrationTest {
     fun roundTripScenario2LockBlockedAndContentionOnInfoLevel() {
         val store = InMemoryStore()
         val callContextManager = CallContextManager()
-        val balletMaster = BalletMaster(store, callContextManager)
+        val nowClock = AtomicLong(10_000L)
+        val balletMaster = BalletMaster(store, callContextManager, clock = nowClock::get)
 
         val stepAEntered = CountDownLatch(1)
         val releaseWorker1 = CountDownLatch(1)
@@ -188,7 +191,7 @@ class LokiRoundTripIntegrationTest {
                 callContextManager.store("lockFlow", "lock-55", isReplay = false, attempt = 0)
                 balletMaster.start()
                     .step(Steps.CHARGE_CARD)
-                    .lease(40L)
+                    .lease(LeasePolicy.MIN_LEASE)
                     .map { _, _ ->
                         stepAEntered.countDown()
                         assertTrue(releaseWorker1.await(5, TimeUnit.SECONDS))
@@ -203,8 +206,8 @@ class LokiRoundTripIntegrationTest {
         worker1.start()
         assertTrue(stepAEntered.await(5, TimeUnit.SECONDS))
 
-        // Wait until worker1's 40ms lease expires
-        Thread.sleep(70)
+        // Advance controllable clock strictly past worker1's lease expiration
+        nowClock.set(10_000L + LeasePolicy.MIN_LEASE + 1L)
 
         // Worker 2 takes over the expired lock -> triggers lock.stolen_expired (WARN)
         val worker2 = Thread {
@@ -212,7 +215,7 @@ class LokiRoundTripIntegrationTest {
                 callContextManager.store("lockFlow", "lock-55", isReplay = false, attempt = 0)
                 balletMaster.start()
                     .step(Steps.CHARGE_CARD)
-                    .lease(1000L)
+                    .lease(5_000L)
                     .map { _, _ ->
                         worker2Entered.countDown()
                         assertTrue(releaseWorker2.await(5, TimeUnit.SECONDS))
@@ -231,12 +234,18 @@ class LokiRoundTripIntegrationTest {
         releaseWorker1.countDown()
         worker1.join(5000)
 
-        // Worker 3 attempts to acquire occupied lock with 20ms lease -> triggers lock.blocked (INFO) and chain.stopped (INFO, outcome=STATE, status=BLOCKED)
+        // Worker 3 attempts to acquire occupied lock -> triggers lock.blocked (INFO) and chain.stopped (INFO, outcome=STATE, status=BLOCKED)
+        val probeClock = AtomicLong(nowClock.get())
+        val worker3BalletMaster = BalletMaster(
+            store,
+            callContextManager,
+            clock = { probeClock.getAndUpdate { t -> minOf(t + 500L, 15_000L) } }
+        )
         try {
             callContextManager.store("lockFlow", "lock-55", isReplay = false, attempt = 0)
-            val blockedResult = balletMaster.start()
+            val blockedResult = worker3BalletMaster.start()
                 .step(Steps.CHARGE_CARD)
-                .lease(20L)
+                .lease(LeasePolicy.MIN_LEASE)
                 .map { _, _ -> "worker3-should-block" }
                 .execute()
             assertTrue(blockedResult.isState)

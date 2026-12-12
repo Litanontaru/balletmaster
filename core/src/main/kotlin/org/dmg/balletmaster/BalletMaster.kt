@@ -12,7 +12,8 @@ import org.dmg.balletmaster.store.Store
 class BalletMaster(
     private val store: Store,
     private val callContextManager: CallContextManager,
-    private val stateConfigRepository: StateConfigRepository = StoreStateConfigRepository(store)
+    private val stateConfigRepository: StateConfigRepository = StoreStateConfigRepository(store),
+    private val clock: () -> Long = System::currentTimeMillis
 ) {
     fun start() =
         Step<Unit>(
@@ -20,7 +21,8 @@ class BalletMaster(
                 store,
                 callContextManager::get,
                 callContextManager::off,
-                callContextManager::setSuffix
+                callContextManager::setSuffix,
+                clock
             )
         )
 

@@ -17,19 +17,18 @@ import java.lang.System.currentTimeMillis
 
 internal class StoreAccessException(override val cause: Throwable) : RuntimeException(cause)
 
-private const val DEFAULT_LEASE = 1000L
-
 class ContextImpl(
     private val store: Store,
     private val callProvider: () -> CallContext?,
     private val off: () -> Unit,
-    private val onSetSuffix: (Any) -> Unit = {}
+    private val onSetSuffix: (Any) -> Unit = {},
+    private val clock: () -> Long = ::currentTimeMillis
 ) : InternalContext, LoggingContext {
     private val call: CallContext? get() = callProvider()
 
     private var stepId: StepId = DefaultStep
     private var stepSuffix: Any = ""
-    private var lease = DEFAULT_LEASE
+    private var lease = LeasePolicy.DEFAULT_LEASE
 
     private val key: String get() = stepKey(stepId)
 
@@ -55,12 +54,11 @@ class ContextImpl(
     override fun setStep(stepId: StepId) {
         this.stepId = stepId
         this.stepSuffix = operationSuffix
-        this.lease = DEFAULT_LEASE
+        this.lease = LeasePolicy.DEFAULT_LEASE
     }
 
     override fun setLease(lease: Long) {
-        require(lease > 0) { "Lease must be positive, got $lease" }
-        this.lease = lease
+        this.lease = LeasePolicy.validateLease(lease, clock())
     }
 
     override fun setSuffix(suffix: Any) {
@@ -131,11 +129,11 @@ class ContextImpl(
     private fun tryLock(): Result<Long> {
         val lockKey = key + "timeout"
         val startNanos = LockLog.startTimer()
-        val deadline = currentTimeMillis() + lease
+        val deadline = LeasePolicy.computeLeaseUntil(clock(), lease)
         var attempts = 0
         var interrupted = false
 
-        while (currentTimeMillis() <= deadline) {
+        while (clock() <= deadline) {
             attempts++
             tryAcquireOnce(lockKey, startNanos, attempts)?.let { return it }
             LockLog.contentionWait(call, stepId, stepSuffix, attempts, startNanos)
@@ -155,8 +153,8 @@ class ContextImpl(
     }
 
     private fun tryAcquireOnce(lockKey: String, startNanos: Long?, attempts: Int): Result<Long>? {
-        val now = currentTimeMillis()
-        val leaseUntil = now + lease
+        val now = clock()
+        val leaseUntil = LeasePolicy.computeLeaseUntil(now, lease)
         return tryLockStep(lockKey, null, leaseUntil, "lock_acquire") {
             LockLog.acquired(call, stepId, stepSuffix, lease, leaseUntil, startNanos, attempts)
         } ?: tryLockStep(lockKey, lessThen(now), leaseUntil, "lock_steal") {
