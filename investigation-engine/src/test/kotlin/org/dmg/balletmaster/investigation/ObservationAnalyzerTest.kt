@@ -416,4 +416,129 @@ class ObservationAnalyzerTest {
         assertEquals(InvestigationStatus.OBSERVATIONS_ONLY, report.summaryStatus)
         assertEquals(FindingType.REPLAY_SWITCHED_TO_LIVE, report.findings.single().type)
     }
+
+    @Test
+    fun diagnosesCheckpointStaleAsLeaseDeadlineExceededWithoutCompetitor() {
+        val report = ObservationAnalyzer.analyze(
+            query(),
+            batch(
+                listOf(
+                    obs(
+                        1,
+                        "step.checkpoint_stale",
+                        "WARN",
+                        attributes = mapOf(
+                            "status" to "STALE",
+                            "suppressedOutcome" to "SUCCESS",
+                            "leaseMs" to 1000L,
+                            "leaseUntil" to 11000L,
+                            "checkedAt" to 11120L
+                        )
+                    ),
+                    obs(
+                        2,
+                        "chain.stopped",
+                        "INFO",
+                        attributes = mapOf("outcome" to "STATE", "status" to "STALE", "executedSteps" to 1, "totalSteps" to 2)
+                    )
+                )
+            )
+        )
+
+        assertEquals(InvestigationStatus.LEASE_DEADLINE_EXCEEDED, report.summaryStatus)
+        val finding = report.findings.single()
+        assertEquals(FindingType.CHECKPOINT_STALE, finding.type)
+        assertEquals(FindingKind.CORRELATED_HYPOTHESIS, finding.kind)
+        assertEquals(FindingSeverity.HIGH, finding.severity)
+        assertEquals(Confidence.HIGH, finding.confidence)
+        assertTrue(finding.correlationComplete)
+        assertEquals(2, finding.evidence.size)
+        assertEquals(11000L, finding.evidence.first().attributes["leaseUntil"])
+        assertEquals(11120L, finding.evidence.first().attributes["checkedAt"])
+        assertEquals("SUCCESS", finding.evidence.first().attributes["suppressedOutcome"])
+        assertTrue(finding.details.contains("does not require or imply a competing worker"))
+    }
+
+    @Test
+    fun diagnosesStaleStopOnlyAsMediumConfidenceAndFailurePlusStaleAsMixedAnomalies() {
+        val stopOnly = ObservationAnalyzer.analyze(
+            query(),
+            batch(
+                listOf(
+                    obs(1, "chain.stopped", "INFO", attributes = mapOf("outcome" to "STATE", "status" to "STALE"))
+                )
+            )
+        )
+        assertEquals(InvestigationStatus.LEASE_DEADLINE_EXCEEDED, stopOnly.summaryStatus)
+        val stopFinding = stopOnly.findings.single()
+        assertEquals(FindingType.CHECKPOINT_STALE, stopFinding.type)
+        assertEquals(FindingKind.OBSERVED_SIGNAL, stopFinding.kind)
+        assertEquals(Confidence.MEDIUM, stopFinding.confidence)
+
+        val suppressedFailure = ObservationAnalyzer.analyze(
+            query(),
+            batch(
+                listOf(
+                    obs(1, "step.exception", "INFO", attributes = mapOf("phase" to "map", "exception" to "IllegalStateException")),
+                    obs(
+                        2,
+                        "step.checkpoint_stale",
+                        "WARN",
+                        attributes = mapOf("status" to "STALE", "suppressedOutcome" to "FAILURE", "leaseUntil" to 11000L, "checkedAt" to 11050L)
+                    ),
+                    obs(3, "chain.stopped", "INFO", attributes = mapOf("outcome" to "STATE", "status" to "STALE"))
+                )
+            )
+        )
+        assertEquals(InvestigationStatus.MIXED_ANOMALIES, suppressedFailure.summaryStatus)
+        assertTrue(suppressedFailure.findings.any { it.type == FindingType.BUSINESS_STEP_FAILURE })
+        val staleFinding = suppressedFailure.findings.first { it.type == FindingType.CHECKPOINT_STALE }
+        assertTrue(staleFinding.summary.contains("suppressedOutcome=FAILURE"))
+    }
+
+    @Test
+    fun diagnosesLeaseOverrunSignalAndRespectsIncompleteCorrelation() {
+        val complete = ObservationAnalyzer.analyze(
+            query(),
+            batch(
+                listOf(
+                    obs(
+                        1,
+                        "lock.lease_overrun",
+                        "WARN",
+                        logger = "org.dmg.balletmaster.lock",
+                        attributes = mapOf(
+                            "leaseMs" to 1000L,
+                            "leaseUntil" to 11000L,
+                            "checkedAt" to 11040L,
+                            "outcome" to "SUCCESS",
+                            "unlockReleased" to true
+                        )
+                    )
+                )
+            )
+        )
+
+        assertEquals(InvestigationStatus.LEASE_DEADLINE_EXCEEDED, complete.summaryStatus)
+        val finding = complete.findings.single()
+        assertEquals(FindingType.LEASE_OVERRUN, finding.type)
+        assertEquals(FindingKind.OBSERVED_SIGNAL, finding.kind)
+        assertEquals(FindingSeverity.MEDIUM, finding.severity)
+        assertEquals(Confidence.HIGH, finding.confidence)
+        assertEquals(11000L, finding.evidence.single().attributes["leaseUntil"])
+        assertEquals(11040L, finding.evidence.single().attributes["checkedAt"])
+        assertEquals(true, finding.evidence.single().attributes["unlockReleased"])
+
+        val incomplete = ObservationAnalyzer.analyze(
+            query(),
+            batch(
+                listOf(
+                    obs(1, "step.checkpoint_stale", "WARN", step = null),
+                    obs(2, "lock.lease_overrun", "WARN", logger = "org.dmg.balletmaster.lock", step = null)
+                )
+            )
+        )
+        assertEquals(2, incomplete.findings.size)
+        assertTrue(incomplete.findings.all { it.confidence == Confidence.LOW && !it.correlationComplete })
+    }
 }

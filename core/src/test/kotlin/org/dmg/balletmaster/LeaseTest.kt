@@ -6,6 +6,7 @@ import org.dmg.balletmaster.context.TechStatus
 import org.dmg.balletmaster.store.InMemoryStore
 import org.dmg.balletmaster.store.Store
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -151,7 +152,8 @@ class LeaseTest {
         releaseStepB.countDown()
         worker1.join(5000)
 
-        assertEquals(Try.success("A-done->B-done"), worker1Result.get())
+        assertEquals(Try.state<String>(TechStatus.STALE), worker1Result.get())
+        assertNull(store.get<Try<*>>("leaseOp:2:0::STEP_B:output").getOrThrow())
     }
 
     @Test
@@ -284,7 +286,8 @@ class LeaseTest {
 
         releaseWorker1.countDown()
         worker1.join(5000)
-        assertTrue(worker1Result.get().isSuccess)
+        assertEquals(Try.state<String>(TechStatus.STALE), worker1Result.get())
+        assertNull(store.get<Try<*>>("leaseOp:3:0::STEP_A:output").getOrThrow())
     }
 
     @Test

@@ -26,6 +26,9 @@ object ObservationAnalyzer {
         "leaseMs",
         "leaseUntil",
         "expectedLeaseUntil",
+        "checkedAt",
+        "suppressedOutcome",
+        "unlockReleased",
         "waitMs",
         "attempts",
         "interrupted",
@@ -274,7 +277,83 @@ object ObservationAnalyzer {
             )
         }
 
-        // 5. Lock contention (BLOCKED)
+        // 5. Checkpoint rejected as STALE (execution deadline expired before checkpoint)
+        val staleCheckpointEvents = observations.filter { obs ->
+            obs.event == "step.checkpoint_stale" ||
+                (obs.event == "chain.stopped" && obs.attrText("status") == "STALE")
+        }
+        for (group in scopeObservations(staleCheckpointEvents)) {
+            val directStale = group.observations.filter { it.event == "step.checkpoint_stale" }
+            val staleStops = group.observations.filter { it.event == "chain.stopped" }
+            val hasBoth = group.complete && directStale.isNotEmpty() && staleStops.isNotEmpty()
+            val suppressedOutcomes = directStale.mapNotNull { it.attrText("suppressedOutcome") }.distinct()
+            val suppressedPart = if (suppressedOutcomes.isNotEmpty()) {
+                " (suppressedOutcome=${suppressedOutcomes.joinToString(",")})"
+            } else {
+                ""
+            }
+            val stepPart = group.key.step?.let { " at step '$it'" } ?: ""
+
+            val kind = if (hasBoth) FindingKind.CORRELATED_HYPOTHESIS else FindingKind.OBSERVED_SIGNAL
+            val confidence = when {
+                !group.complete -> Confidence.LOW
+                directStale.isNotEmpty() -> Confidence.HIGH
+                else -> Confidence.MEDIUM
+            }
+            val summary = if (directStale.isNotEmpty()) {
+                "Checkpoint refused as STALE after lease deadline expired$stepPart$suppressedPart"
+            } else {
+                "Chain stopped with STALE status$stepPart (step.checkpoint_stale event not observed in batch)"
+            }
+            val details = when {
+                hasBoth ->
+                    "Observed ${directStale.size} step.checkpoint_stale and ${staleStops.size} STALE chain.stopped event(s) sharing (${group.key.describe()}). " +
+                        "The execution exceeded its own lease deadline before checkpoint, so output was not persisted$suppressedPart. " +
+                        "STALE does not require or imply a competing worker; linking events to one execution remains a correlated hypothesis without executionId."
+                !group.complete ->
+                    "Observed STALE checkpoint signal with incomplete correlation (${group.key.describe()}); kept un-correlated with LOW confidence."
+                directStale.isNotEmpty() ->
+                    "Observed ${directStale.size} step.checkpoint_stale signal(s) on (${group.key.describe()}). " +
+                        "The execution exceeded its own lease deadline before checkpoint, so output was not persisted$suppressedPart. STALE does not require or imply a competing worker."
+                else ->
+                    "Observed ${staleStops.size} chain.stopped(status=STALE) signal(s) on (${group.key.describe()}) without a matching step.checkpoint_stale event in this batch."
+            }
+
+            findings += buildFinding(
+                type = FindingType.CHECKPOINT_STALE,
+                severity = FindingSeverity.HIGH,
+                confidence = confidence,
+                kind = kind,
+                group = group,
+                summary = summary,
+                details = details
+            )
+        }
+
+        // 6. Local lease overrun (step finished at or past leaseUntil without STALE checkpoint rejection)
+        val leaseOverruns = observations.filter { it.event == "lock.lease_overrun" }
+        for (group in scopeObservations(leaseOverruns)) {
+            val confidence = if (group.complete) Confidence.HIGH else Confidence.LOW
+            val stepPart = group.key.step?.let { " on step '$it'" } ?: ""
+            val details = if (group.complete) {
+                "Observed ${group.observations.size} lock.lease_overrun signal(s) on (${group.key.describe()}). " +
+                    "Step execution (including Store checkpoint/unlock) finished at or past its lease deadline. " +
+                    "This is an operational lease-budget violation warning and does not by itself prove a concurrent takeover or output conflict."
+            } else {
+                "Observed lock.lease_overrun signal with incomplete correlation (${group.key.describe()}); kept un-correlated with LOW confidence."
+            }
+            findings += buildFinding(
+                type = FindingType.LEASE_OVERRUN,
+                severity = FindingSeverity.MEDIUM,
+                confidence = confidence,
+                kind = FindingKind.OBSERVED_SIGNAL,
+                group = group,
+                summary = "Step execution exceeded its configured lease deadline$stepPart",
+                details = details
+            )
+        }
+
+        // 7. Lock contention (BLOCKED)
         val blockedEvents = observations.filter { obs ->
             obs.event == "lock.blocked" ||
                 (obs.event == "chain.stopped" && obs.attrText("status") == "BLOCKED")
@@ -313,7 +392,7 @@ object ObservationAnalyzer {
             )
         }
 
-        // 6. Lock wait interrupted
+        // 8. Lock wait interrupted
         val waitInterrupted = observations.filter { it.event == "lock.wait_interrupted" }
         for (group in scopeObservations(waitInterrupted)) {
             val confidence = if (group.complete) Confidence.HIGH else Confidence.LOW
@@ -333,7 +412,7 @@ object ObservationAnalyzer {
             )
         }
 
-        // 7. Replay switched to live
+        // 9. Replay switched to live
         val switchedToLive = observations.filter { it.event == "replay.switched_to_live" }
         for (group in scopeObservations(switchedToLive)) {
             val confidence = if (group.complete) Confidence.HIGH else Confidence.LOW
@@ -353,7 +432,7 @@ object ObservationAnalyzer {
             )
         }
 
-        // 8. Unparsed observations
+        // 10. Unparsed observations
         val unparsed = observations.filter { it.parseError != null }
         if (unparsed.isNotEmpty()) {
             val ordered = unparsed.sortedBy { it.timestampNs }
@@ -446,16 +525,19 @@ object ObservationAnalyzer {
         val hasInfra = FindingType.STORE_INFRASTRUCTURE_ERROR in types ||
             FindingType.UNEXPECTED_STEP_EXCEPTION in types
         val hasLeaseRace = FindingType.LEASE_EXPIRY_RACE in types
+        val hasDeadlineExceeded = FindingType.CHECKPOINT_STALE in types ||
+            FindingType.LEASE_OVERRUN in types
         val hasFailure = FindingType.BUSINESS_STEP_FAILURE in types
         val hasContention = FindingType.LOCK_CONTENTION_BLOCKED in types ||
             FindingType.LOCK_WAIT_INTERRUPTED in types
 
-        val activeBuckets = listOf(hasInfra, hasLeaseRace, hasFailure, hasContention).count { it }
+        val activeBuckets = listOf(hasInfra, hasLeaseRace, hasDeadlineExceeded, hasFailure, hasContention).count { it }
         return when {
             activeBuckets == 0 -> InvestigationStatus.OBSERVATIONS_ONLY
             activeBuckets > 1 -> InvestigationStatus.MIXED_ANOMALIES
             hasInfra -> InvestigationStatus.INFRASTRUCTURE_ERROR
             hasLeaseRace -> InvestigationStatus.LEASE_RACE_DETECTED
+            hasDeadlineExceeded -> InvestigationStatus.LEASE_DEADLINE_EXCEEDED
             hasFailure -> InvestigationStatus.FAILURE_DETECTED
             else -> InvestigationStatus.CONTENTION_DETECTED
         }

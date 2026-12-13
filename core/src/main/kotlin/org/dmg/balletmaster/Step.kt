@@ -4,6 +4,7 @@ import org.dmg.balletmaster.context.InternalContext
 import org.dmg.balletmaster.context.LeasePolicy
 import org.dmg.balletmaster.context.StoreAccessException
 import org.dmg.balletmaster.context.TechStatus.SKIP
+import org.dmg.balletmaster.context.TechStatus.STALE
 import org.dmg.balletmaster.logging.BalletMdc
 import org.dmg.balletmaster.logging.StepLog
 import org.dmg.balletmaster.util.and
@@ -76,8 +77,15 @@ class Step<T : Any> private constructor(
             StepLog.checkpointBypassed(context, stepId, output)
             output
         } else {
-            context.setOutput(output)
-                .onSuccess { saved -> StepLog.checkpointResult(context, stepId, output, saved) } and output
+            val deadline = context.leaseDeadline()
+            val checkedAt = context.currentTime()
+            if (checkedAt >= deadline) {
+                StepLog.checkpointStale(context, stepId, output, context.leaseDuration(), deadline, checkedAt)
+                Try.state(STALE)
+            } else {
+                context.setOutput(output)
+                    .onSuccess { saved -> StepLog.checkpointResult(context, stepId, output, saved) } and output
+            }
         }
     }
 

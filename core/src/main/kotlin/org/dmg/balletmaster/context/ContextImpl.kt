@@ -5,11 +5,13 @@ import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.Try
 import org.dmg.balletmaster.context.TechStatus.BLOCKED
 import org.dmg.balletmaster.context.TechStatus.NO_CALL
+import org.dmg.balletmaster.context.TechStatus.STALE
 import org.dmg.balletmaster.logging.BalletMdc
 import org.dmg.balletmaster.logging.LockLog
 import org.dmg.balletmaster.logging.LoggingContext
 import org.dmg.balletmaster.logging.StepLog
 import org.dmg.balletmaster.logging.logStoreError
+import org.dmg.balletmaster.logging.stateStatusOrNull
 import org.dmg.balletmaster.store.Store
 import org.dmg.balletmaster.store.lessThen
 import org.dmg.balletmaster.util.and
@@ -29,6 +31,7 @@ class ContextImpl(
     private var stepId: StepId = DefaultStep
     private var stepSuffix: Any = ""
     private var lease = LeasePolicy.DEFAULT_LEASE
+    private var activeLeaseUntil: Long? = null
 
     private val key: String get() = stepKey(stepId)
 
@@ -74,6 +77,13 @@ class ContextImpl(
     override fun setOutput(value: Try<Any>): Result<Boolean> =
         (key + "output").let { store.set(it, value).logStoreFailure("set_output", it) }
 
+    override fun currentTime(): Long = clock()
+
+    override fun leaseDeadline(): Long =
+        checkNotNull(activeLeaseUntil) { "No active lease deadline outside step execution" }
+
+    override fun leaseDuration(): Long = lease
+
     override fun <R : Any> originalOutput(): Result<Try<R>?> =
         (previousAttemptKey + "output").let { store.get<Try<R>>(it).logStoreFailure("original_output", it) }
 
@@ -99,13 +109,22 @@ class ContextImpl(
     private fun <R : Any> executeWithLease(acquired: Long, action: () -> Try<R>): Try<R> {
         val startNanos = StepLog.startTimer()
         var unlockResult: Result<Boolean>
+        activeLeaseUntil = acquired
         val stepResult = try {
             StepLog.stepStarted(call, stepId, stepSuffix, lease, isReplay())
             runProtectedAction(action)
         } finally {
             unlockResult = safeUnlock(acquired)
+            activeLeaseUntil = null
         }
-        return (if (stepResult.isError) stepResult else unlockResult and stepResult).also {
+        val finalResult = if (stepResult.isError) stepResult else unlockResult and stepResult
+        if (stepResult.stateStatusOrNull() != STALE) {
+            val now = clock()
+            if (now >= acquired) {
+                LockLog.leaseOverrun(call, stepId, stepSuffix, lease, acquired, now, stepResult, unlockResult.getOrNull())
+            }
+        }
+        return finalResult.also {
             StepLog.stepCompleted(call, stepId, stepSuffix, it, startNanos)
         }
     }

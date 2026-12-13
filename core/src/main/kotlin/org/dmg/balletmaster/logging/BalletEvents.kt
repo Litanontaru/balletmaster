@@ -7,6 +7,7 @@ import org.dmg.balletmaster.context.InternalContext
 import org.dmg.balletmaster.context.TechStatus.BLOCKED
 import org.dmg.balletmaster.context.TechStatus.NO_CALL
 import org.dmg.balletmaster.context.TechStatus.SKIP
+import org.dmg.balletmaster.context.TechStatus.STALE
 
 internal inline fun <T> Result<T>.logStoreFailure(
     storeOp: String,
@@ -167,6 +168,26 @@ internal object LockLog {
         }
     }
 
+    fun leaseOverrun(
+        call: CallContext?,
+        stepId: StepId,
+        suffix: Any,
+        leaseMs: Long,
+        leaseUntil: Long,
+        checkedAt: Long,
+        result: Try<*>,
+        unlockReleased: Boolean?
+    ) {
+        BalletLoggers.lock.warnEvent("lock.lease_overrun") {
+            correlation(call, stepId, suffix)
+            attr("leaseMs", leaseMs)
+            attr("leaseUntil", leaseUntil)
+            attr("checkedAt", checkedAt)
+            attr("outcome", result.outcomeLabel())
+            attr("unlockReleased", unlockReleased)
+        }
+    }
+
     private fun LogAttrs.lockAcquireAttrs(
         call: CallContext?,
         stepId: StepId,
@@ -287,6 +308,24 @@ internal object StepLog {
             BalletLoggers.step.debugEvent("step.checkpoint_saved") { checkpointAttrs(call, stepId, suffix, output) }
         } else {
             BalletLoggers.step.warnEvent("step.checkpoint_not_saved") { checkpointAttrs(call, stepId, suffix, output) }
+        }
+    }
+
+    fun checkpointStale(
+        context: InternalContext,
+        stepId: StepId,
+        suppressedOutput: Try<*>,
+        leaseMs: Long,
+        leaseUntil: Long,
+        checkedAt: Long
+    ) {
+        BalletLoggers.step.warnEvent("step.checkpoint_stale") {
+            correlation(context, stepId)
+            attr("status", STALE)
+            attr("suppressedOutcome", suppressedOutput.outcomeLabel())
+            attr("leaseMs", leaseMs)
+            attr("leaseUntil", leaseUntil)
+            attr("checkedAt", checkedAt)
         }
     }
 

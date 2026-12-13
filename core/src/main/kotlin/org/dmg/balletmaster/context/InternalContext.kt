@@ -11,6 +11,9 @@ interface InternalContext : Context {
     fun idempotencyGate(): Result<Boolean>
     fun setOutput(value: Try<Any>): Result<Boolean>
     fun setSuffix(suffix: Any)
+    fun currentTime(): Long
+    fun leaseDeadline(): Long
+    fun leaseDuration(): Long
 
     //REPLAY
 

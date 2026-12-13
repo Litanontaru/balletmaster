@@ -276,10 +276,23 @@ class LokiRoundTripIntegrationTest {
         assertEquals("BLOCKED", blockedObs.attributes["status"])
         assertEquals("CHARGE_CARD", blockedObs.correlation?.step)
 
-        val chainStopObs = queryResult.observations.first { it.event == "chain.stopped" }
-        assertEquals("INFO", chainStopObs.level)
-        assertEquals("STATE", chainStopObs.attributes["outcome"])
-        assertEquals("BLOCKED", chainStopObs.attributes["status"])
+        val staleCheckpointObs = queryResult.observations.first { it.event == "step.checkpoint_stale" }
+        assertEquals("WARN", staleCheckpointObs.level)
+        assertEquals("STALE", staleCheckpointObs.attributes["status"])
+        assertEquals("SUCCESS", staleCheckpointObs.attributes["suppressedOutcome"])
+        assertEquals("CHARGE_CARD", staleCheckpointObs.correlation?.step)
+
+        val staleStopObs = queryResult.observations.first {
+            it.event == "chain.stopped" && it.attributes["status"] == "STALE"
+        }
+        assertEquals("INFO", staleStopObs.level)
+        assertEquals("STATE", staleStopObs.attributes["outcome"])
+
+        val blockedStopObs = queryResult.observations.first {
+            it.event == "chain.stopped" && it.attributes["status"] == "BLOCKED"
+        }
+        assertEquals("INFO", blockedStopObs.level)
+        assertEquals("STATE", blockedStopObs.attributes["outcome"])
 
         val stolenObs = queryResult.observations.first { it.event == "lock.stolen_expired" }
         assertEquals("WARN", stolenObs.level)

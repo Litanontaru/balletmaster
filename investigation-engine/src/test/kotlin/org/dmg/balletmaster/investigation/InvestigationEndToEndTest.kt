@@ -251,6 +251,117 @@ class InvestigationEndToEndTest {
         assertEquals("CAPTURE_PAYMENT", leaseFinding.step)
         assertEquals(0, leaseFinding.attempt)
         assertEquals("", leaseFinding.suffix)
+        assertTrue(report.findings.any { it.type == FindingType.CHECKPOINT_STALE })
         assertTrue(report.findings.any { it.type == FindingType.LOCK_CONTENTION_BLOCKED })
+    }
+
+    @Test
+    fun endToEndDiagnosesStaleCheckpointWithoutCompetitorFromRealCoreLogs() {
+        val store = InMemoryStore()
+        val ccm = CallContextManager()
+        val nowClock = AtomicLong(10_000L)
+        val bm = BalletMaster(store, ccm, clock = nowClock::get)
+
+        ccm.store("payFlow", "pay-stale-1", isReplay = false, attempt = 0)
+        try {
+            val res = bm.start()
+                .step(Steps.RESERVE_FUNDS)
+                .lease(LeasePolicy.MIN_LEASE)
+                .map { _, _ ->
+                    nowClock.set(10_000L + LeasePolicy.MIN_LEASE + 80L)
+                    "late-result"
+                }
+                .checkPoint()
+                .execute()
+            assertTrue(res.isState)
+        } finally {
+            ccm.clear()
+        }
+
+        appender.stop()
+        val lines = logOutput.toString(StandardCharsets.UTF_8).lines().map { it.trim() }.filter { it.isNotBlank() }
+        serveLines(lines)
+
+        val now = Instant.now()
+        val report = createInvestigator().investigate(
+            OperationQuery(
+                app = "payments",
+                environment = "prod",
+                operationId = "pay-stale-1",
+                start = now.minusSeconds(60),
+                end = now
+            )
+        )
+
+        assertEquals(InvestigationStatus.LEASE_DEADLINE_EXCEEDED, report.summaryStatus)
+        val staleFinding = report.findings.single()
+        assertEquals(FindingType.CHECKPOINT_STALE, staleFinding.type)
+        assertEquals(FindingKind.CORRELATED_HYPOTHESIS, staleFinding.kind)
+        assertEquals(Confidence.HIGH, staleFinding.confidence)
+        assertEquals("RESERVE_FUNDS", staleFinding.step)
+        assertTrue(
+            staleFinding.evidence.any {
+                it.event == "step.checkpoint_stale" &&
+                    it.attributes["leaseUntil"].toString() == "11000" &&
+                    it.attributes["checkedAt"].toString() == "11080"
+            }
+        )
+        assertTrue(staleFinding.evidence.any { it.event == "chain.stopped" && it.attributes["status"] == "STALE" })
+    }
+
+    @Test
+    fun endToEndDiagnosesPostGateLeaseOverrunFromRealCoreLogs() {
+        val delegate = InMemoryStore()
+        val nowClock = AtomicLong(10_000L)
+        val slowOutputStore = object : Store by delegate {
+            override fun set(key: String, value: Any?): Result<Boolean> {
+                if (key.endsWith(":output")) {
+                    nowClock.set(10_000L + LeasePolicy.MIN_LEASE + 45L)
+                }
+                return delegate.set(key, value)
+            }
+        }
+        val ccm = CallContextManager()
+        val bm = BalletMaster(slowOutputStore, ccm, clock = nowClock::get)
+
+        ccm.store("payFlow", "pay-overrun-1", isReplay = false, attempt = 0)
+        try {
+            val res = bm.start()
+                .step(Steps.CAPTURE_PAYMENT)
+                .lease(LeasePolicy.MIN_LEASE)
+                .map { _, _ ->
+                    nowClock.set(10_000L + LeasePolicy.MIN_LEASE - 10L)
+                    "captured"
+                }
+                .checkPoint()
+                .execute()
+            assertTrue(res.isSuccess)
+        } finally {
+            ccm.clear()
+        }
+
+        appender.stop()
+        val lines = logOutput.toString(StandardCharsets.UTF_8).lines().map { it.trim() }.filter { it.isNotBlank() }
+        serveLines(lines)
+
+        val now = Instant.now()
+        val report = createInvestigator().investigate(
+            OperationQuery(
+                app = "payments",
+                environment = "prod",
+                operationId = "pay-overrun-1",
+                start = now.minusSeconds(60),
+                end = now
+            )
+        )
+
+        assertEquals(InvestigationStatus.LEASE_DEADLINE_EXCEEDED, report.summaryStatus)
+        val overrunFinding = report.findings.single()
+        assertEquals(FindingType.LEASE_OVERRUN, overrunFinding.type)
+        assertEquals(FindingKind.OBSERVED_SIGNAL, overrunFinding.kind)
+        assertEquals(Confidence.HIGH, overrunFinding.confidence)
+        assertEquals("CAPTURE_PAYMENT", overrunFinding.step)
+        assertEquals("11000", overrunFinding.evidence.single().attributes["leaseUntil"].toString())
+        assertEquals("11045", overrunFinding.evidence.single().attributes["checkedAt"].toString())
     }
 }

@@ -1289,4 +1289,173 @@ class LoggingTest {
         assertTrue(events("step.skipped_gate").isEmpty())
         assertTrue(events("step.skipped_idempotent").isEmpty())
     }
+
+    @Test
+    fun staleCheckpointLogsWarningAndChainStoppedOnInfoWithoutDuplicateOverrun() {
+        sdkLogger.level = Level.INFO
+        val store = InMemoryStore()
+        val callContextManager = CallContextManager()
+        val now = AtomicLong(10_000L)
+        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
+
+        callContextManager.store("staleLogOp", "s-1", isReplay = false, attempt = 0)
+        try {
+            val res = balletMaster.start()
+                .step(Steps.STEP_A)
+                .lease(LeasePolicy.MIN_LEASE)
+                .map { _, _ ->
+                    now.set(10_000L + LeasePolicy.MIN_LEASE + 75L)
+                    "too-late"
+                }
+                .checkPoint()
+                .execute()
+            assertTrue(res.isState)
+        } finally {
+            callContextManager.clear()
+        }
+
+        val staleEvents = events("step.checkpoint_stale", Level.WARN)
+        assertEquals(1, staleEvents.size)
+        val staleAttrs = staleEvents[0].attrs()
+        assertEquals("STALE", staleAttrs["status"])
+        assertEquals("SUCCESS", staleAttrs["suppressedOutcome"])
+        assertEquals(LeasePolicy.MIN_LEASE, staleAttrs["leaseMs"])
+        assertEquals(10_000L + LeasePolicy.MIN_LEASE, staleAttrs["leaseUntil"])
+        assertEquals(10_000L + LeasePolicy.MIN_LEASE + 75L, staleAttrs["checkedAt"])
+        assertFalse(staleAttrs.containsKey("overrunMs"))
+        assertEquals(BalletLoggers.STEP, staleEvents[0].loggerName)
+
+        val stoppedEvents = events("chain.stopped", Level.INFO)
+        assertEquals(1, stoppedEvents.size)
+        assertEquals("STATE", stoppedEvents[0].attrs()["outcome"])
+        assertEquals("STALE", stoppedEvents[0].attrs()["status"])
+
+        // Must not double-report overrun when step.checkpoint_stale already fired
+        assertTrue(events("lock.lease_overrun").isEmpty())
+    }
+
+    @Test
+    fun staleSuppressingFailureAndUnlockErrorLogAllDiagnosticSignals() {
+        sdkLogger.level = Level.INFO
+        val delegate = InMemoryStore()
+        val now = AtomicLong(10_000L)
+        val failingUnlockStore = object : Store by delegate {
+            override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> =
+                if (key.endsWith(":timeout") && valueChange.second == null) {
+                    Result.failure(RuntimeException("unlock io failed"))
+                } else {
+                    delegate.set(key, valueChange)
+                }
+        }
+        val callContextManager = CallContextManager()
+        val balletMaster = BalletMaster(failingUnlockStore, callContextManager, clock = now::get)
+
+        callContextManager.store("staleFailLogOp", "sf-1", isReplay = false, attempt = 0)
+        try {
+            val res = balletMaster.start()
+                .step(Steps.STEP_A)
+                .lease(LeasePolicy.MIN_LEASE)
+                .map { _, _ ->
+                    now.set(10_000L + LeasePolicy.MIN_LEASE + 20L)
+                    throw IllegalArgumentException("business failure")
+                }
+                .checkPoint()
+                .execute()
+            assertTrue(res.isError)
+        } finally {
+            callContextManager.clear()
+        }
+
+        val exEvents = events("step.exception", Level.INFO)
+        assertEquals(1, exEvents.size)
+        assertEquals("IllegalArgumentException", exEvents[0].attrs()["exception"])
+
+        val staleEvents = events("step.checkpoint_stale", Level.WARN)
+        assertEquals(1, staleEvents.size)
+        assertEquals("FAILURE", staleEvents[0].attrs()["suppressedOutcome"])
+        assertEquals(10_000L + LeasePolicy.MIN_LEASE, staleEvents[0].attrs()["leaseUntil"])
+        assertEquals(10_000L + LeasePolicy.MIN_LEASE + 20L, staleEvents[0].attrs()["checkedAt"])
+
+        val storeErrors = events("store.error", Level.ERROR)
+        assertEquals(1, storeErrors.size)
+        assertEquals("lock_unlock", storeErrors[0].attrs()["storeOp"])
+
+        val stoppedEvents = events("chain.stopped", Level.INFO)
+        assertEquals(1, stoppedEvents.size)
+        assertEquals("ERROR", stoppedEvents[0].attrs()["outcome"])
+    }
+
+    @Test
+    fun postGateOverrunAndNonCheckpointedOverrunLogLeaseOverrunWarningOnInfo() {
+        sdkLogger.level = Level.INFO
+        val delegate = InMemoryStore()
+        val now = AtomicLong(10_000L)
+        val slowOutputStore = object : Store by delegate {
+            override fun set(key: String, value: Any?): Result<Boolean> {
+                if (key.endsWith(":output")) {
+                    now.set(10_000L + LeasePolicy.MIN_LEASE + 35L)
+                }
+                return delegate.set(key, value)
+            }
+        }
+        val callContextManager = CallContextManager()
+
+        // 1. Post-gate overrun during setOutput()
+        callContextManager.store("overrunOp", "ov-1", isReplay = false, attempt = 0)
+        try {
+            val res = BalletMaster(slowOutputStore, callContextManager, clock = now::get)
+                .start()
+                .step(Steps.STEP_A)
+                .lease(LeasePolicy.MIN_LEASE)
+                .map { _, _ ->
+                    now.set(10_000L + LeasePolicy.MIN_LEASE - 5L)
+                    "committed"
+                }
+                .checkPoint()
+                .execute()
+            assertTrue(res.isSuccess)
+        } finally {
+            callContextManager.clear()
+        }
+
+        // 2. Step without checkPoint() exceeding lease
+        now.set(20_000L)
+        callContextManager.store("overrunOp", "ov-2", isReplay = false, attempt = 0)
+        try {
+            val res = BalletMaster(delegate, callContextManager, clock = now::get)
+                .start()
+                .step(Steps.STEP_B)
+                .lease(LeasePolicy.MIN_LEASE)
+                .map { _, _ ->
+                    now.set(20_000L + LeasePolicy.MIN_LEASE + 90L)
+                    "no-cp-done"
+                }
+                .execute()
+            assertTrue(res.isSuccess)
+        } finally {
+            callContextManager.clear()
+        }
+
+        val overruns = events("lock.lease_overrun", Level.WARN)
+        assertEquals(2, overruns.size)
+        assertTrue(overruns.all { it.loggerName == BalletLoggers.LOCK })
+
+        val postGateAttrs = overruns[0].attrs()
+        assertEquals("ov-1", postGateAttrs[BalletMdc.OPERATION_ID])
+        assertEquals(10_000L + LeasePolicy.MIN_LEASE, postGateAttrs["leaseUntil"])
+        assertEquals(10_000L + LeasePolicy.MIN_LEASE + 35L, postGateAttrs["checkedAt"])
+        assertFalse(postGateAttrs.containsKey("overrunMs"))
+        assertEquals("SUCCESS", postGateAttrs["outcome"])
+        assertEquals(true, postGateAttrs["unlockReleased"])
+
+        val noCpAttrs = overruns[1].attrs()
+        assertEquals("ov-2", noCpAttrs[BalletMdc.OPERATION_ID])
+        assertEquals(20_000L + LeasePolicy.MIN_LEASE, noCpAttrs["leaseUntil"])
+        assertEquals(20_000L + LeasePolicy.MIN_LEASE + 90L, noCpAttrs["checkedAt"])
+        assertFalse(noCpAttrs.containsKey("overrunMs"))
+        assertEquals("SUCCESS", noCpAttrs["outcome"])
+        assertEquals(true, noCpAttrs["unlockReleased"])
+
+        assertTrue(events("step.checkpoint_stale").isEmpty())
+    }
 }

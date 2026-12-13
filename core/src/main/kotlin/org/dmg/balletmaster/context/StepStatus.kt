@@ -10,6 +10,7 @@ enum class StepStatus : Value {
 enum class TechStatus : Value {
     SKIP,
     BLOCKED,
+    STALE,
     NO_CALL,
     NO_OP,
     OLD_EXCEPTION
