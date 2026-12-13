@@ -9,6 +9,7 @@ import org.dmg.balletmaster.context.CallContext
 import org.dmg.balletmaster.context.CallContextManager
 import org.dmg.balletmaster.context.ContextImpl
 import org.dmg.balletmaster.context.LeasePolicy
+import org.dmg.balletmaster.context.LockWaitPolicy
 import org.dmg.balletmaster.context.TestTimeSource
 import org.dmg.balletmaster.context.TimeSource
 import org.dmg.balletmaster.logging.BalletLoggers
@@ -462,7 +463,7 @@ class LoggingTest {
             {},
             timeSource = object : TimeSource {
                 override fun currentTimeMillis(): Long = timeSource.currentTimeMillis()
-                override fun nanoTime(): Long = probeNanos.getAndAdd(500_000_000L)
+                override fun nanoTime(): Long = probeNanos.getAndAdd(300_000_000L)
             }
         ).apply {
             setStep(Steps.STEP_A)
@@ -477,6 +478,7 @@ class LoggingTest {
         assertEquals(1, events("lock.stolen_expired", Level.WARN).size)
         assertEquals(1, events("lock.stale_unlock_skipped", Level.WARN).size)
         assertEquals(1, events("lock.blocked", Level.INFO).size)
+        assertEquals(LockWaitPolicy.DEFAULT_MAX_WAIT_MS, events("lock.blocked", Level.INFO)[0].attrs()["waitTimeoutMs"])
         assertEquals(1, events("lock.released", Level.TRACE).size)
         assertTrue(events("lock.stolen_expired").all { it.loggerName == BalletLoggers.LOCK })
         assertFalse(events("lock.contention_wait", Level.TRACE).isEmpty())
@@ -1287,6 +1289,7 @@ class LoggingTest {
 
         assertEquals(1, events("step.exception", Level.INFO).size)
         assertEquals(1, events("lock.blocked", Level.INFO).size)
+        assertEquals(LockWaitPolicy.DEFAULT_MAX_WAIT_MS, events("lock.blocked", Level.INFO)[0].attrs()["waitTimeoutMs"])
         val stopped = events("chain.stopped", Level.INFO)
         assertEquals(2, stopped.size)
         assertEquals(setOf("FAILURE", "STATE"), stopped.map { it.attrs()["outcome"] }.toSet())

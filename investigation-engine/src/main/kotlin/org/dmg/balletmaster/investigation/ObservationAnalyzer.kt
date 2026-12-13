@@ -30,6 +30,7 @@ object ObservationAnalyzer {
         "checkedAtNanos",
         "suppressedOutcome",
         "unlockReleased",
+        "waitTimeoutMs",
         "waitMs",
         "attempts",
         "interrupted",

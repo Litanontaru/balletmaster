@@ -140,6 +140,7 @@ internal object LockLog {
         stepId: StepId,
         suffix: Any,
         leaseMs: Long,
+        waitTimeoutMs: Long,
         startNanos: Long?,
         attempts: Int,
         interrupted: Boolean
@@ -148,6 +149,7 @@ internal object LockLog {
             correlation(call, stepId, suffix)
             attr("status", BLOCKED)
             attr("leaseMs", leaseMs)
+            attr("waitTimeoutMs", waitTimeoutMs)
             attr("waitMs", elapsedMillis(startNanos))
             attr("attempts", attempts)
             attr("interrupted", interrupted)

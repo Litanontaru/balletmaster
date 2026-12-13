@@ -23,7 +23,8 @@ class ContextImpl(
     private val callProvider: () -> CallContext?,
     private val off: () -> Unit,
     private val onSetSuffix: (Any) -> Unit = {},
-    private val timeSource: TimeSource = SystemTimeSource
+    private val timeSource: TimeSource = SystemTimeSource,
+    private val lockWaitPolicy: LockWaitPolicy = LockWaitPolicy.DEFAULT
 ) : InternalContext, LoggingContext {
     private data class AcquiredLease(val leaseUntil: Long, val deadlineNanos: Long)
 
@@ -156,17 +157,26 @@ class ContextImpl(
         val lockKey = key + "timeout"
         val startNanos = LockLog.startTimer()
         LeasePolicy.validateLease(lease, timeSource.currentTimeMillis())
-        val waitDeadlineNanos = LeasePolicy.computeDeadlineNanos(timeSource.nanoTime(), lease)
+        val waitTimeoutMs = lockWaitPolicy.resolveWaitTimeoutMs(lease)
+        val waitDeadlineNanos = LeasePolicy.computeWaitDeadlineNanos(timeSource.nanoTime(), waitTimeoutMs)
         var attempts = 0
         var interrupted = false
+        var sleepMs = INITIAL_POLL_INTERVAL_MS
 
-        while (timeSource.nanoTime() - waitDeadlineNanos <= 0L) {
+        while (true) {
             attempts++
             tryAcquireOnce(lockKey, startNanos, attempts)?.let { return it }
+
+            val remainingNanos = waitDeadlineNanos - timeSource.nanoTime()
+            if (remainingNanos <= 0L) break
+
             LockLog.contentionWait(call, stepId, stepSuffix, attempts, startNanos)
+            val remainingMs = (remainingNanos + 999_999L) / 1_000_000L
+            val nextSleepMs = minOf(sleepMs, remainingMs)
+            sleepMs = minOf(sleepMs * 2L, MAX_POLL_INTERVAL_MS)
 
             try {
-                Thread.sleep(10)
+                Thread.sleep(nextSleepMs)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 interrupted = true
@@ -175,7 +185,7 @@ class ContextImpl(
             }
         }
 
-        LockLog.blocked(call, stepId, stepSuffix, lease, startNanos, attempts, interrupted)
+        LockLog.blocked(call, stepId, stepSuffix, lease, waitTimeoutMs, startNanos, attempts, interrupted)
         return Result.success(null)
     }
 
@@ -227,4 +237,9 @@ class ContextImpl(
         targetKey: String,
         targetStepId: StepId = stepId
     ): Result<T> = logStoreError(call, targetStepId, stepSuffix, storeOp, targetKey)
+
+    private companion object {
+        const val INITIAL_POLL_INTERVAL_MS = 10L
+        const val MAX_POLL_INTERVAL_MS = 200L
+    }
 }

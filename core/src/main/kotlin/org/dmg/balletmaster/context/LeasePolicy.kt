@@ -55,4 +55,11 @@ object LeasePolicy {
         }
         return startNanos + lease * NANOS_PER_MILLI
     }
+
+    internal fun computeWaitDeadlineNanos(startNanos: Long, waitTimeoutMs: Long): Long {
+        require(waitTimeoutMs in 0L..MAX_LEASE) {
+            "Lock wait timeout must be between 0 and $MAX_LEASE ms, got $waitTimeoutMs"
+        }
+        return startNanos + waitTimeoutMs * NANOS_PER_MILLI
+    }
 }
