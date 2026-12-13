@@ -5,11 +5,8 @@ import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.Try
 import org.dmg.balletmaster.context.TechStatus.BLOCKED
 import org.dmg.balletmaster.context.TechStatus.NO_CALL
-import org.dmg.balletmaster.context.TechStatus.STALE
 import org.dmg.balletmaster.logging.ExecutionLog
-import org.dmg.balletmaster.logging.stateStatusOrNull
 import org.dmg.balletmaster.store.Store
-import org.dmg.balletmaster.store.lessThen
 import org.dmg.balletmaster.util.and
 
 internal class StoreAccessException(override val cause: Throwable) : RuntimeException(cause)
@@ -18,10 +15,10 @@ class ContextImpl internal constructor(
     private val store: Store,
     internal val state: ExecutionState,
     private val log: ExecutionLog,
+    private val lock: StepLock,
     private val off: () -> Unit,
     private val onSetSuffix: (Any) -> Unit,
-    private val timeSource: TimeSource,
-    private val lockWaitPolicy: LockWaitPolicy
+    private val timeSource: TimeSource
 ) : InternalContext {
     constructor(
         store: Store,
@@ -41,7 +38,15 @@ class ContextImpl internal constructor(
         lockWaitPolicy: LockWaitPolicy
     ) : this(store, state, ExecutionLog(state), off, onSetSuffix, timeSource, lockWaitPolicy)
 
-    private data class AcquiredLease(val leaseUntil: Long, val deadlineNanos: Long)
+    private constructor(
+        store: Store,
+        state: ExecutionState,
+        log: ExecutionLog,
+        off: () -> Unit,
+        onSetSuffix: (Any) -> Unit,
+        timeSource: TimeSource,
+        lockWaitPolicy: LockWaitPolicy
+    ) : this(store, state, log, StepLock(store, state, log, timeSource, lockWaitPolicy), off, onSetSuffix, timeSource)
 
     private val key: String get() = stepKey(state.stepId)
 
@@ -102,33 +107,31 @@ class ContextImpl internal constructor(
 
     override fun <R : Any> execute(action: () -> Try<R>): Try<R> =
         log.withStepMdc {
-            if (state.call == null) Try.state<R>(NO_CALL).also { log.noCall() }
-            else tryLock() and { acquired ->
-                if (acquired != null) executeWithLease(acquired, action) else Try.state(BLOCKED)
+            if (state.call == null) {
+                log.noCall()
+                Try.state(NO_CALL)
+            } else {
+                val lockKey = key + "timeout"
+                lock.acquire(lockKey) and { acquired ->
+                    if (acquired == null) {
+                        Try.state(BLOCKED)
+                    } else {
+                        var unlockResult: Result<Boolean>
+                        state.beginLease(acquired.leaseUntil, acquired.deadlineNanos)
+                        val stepResult = try {
+                            log.stepStarted()
+                            runProtectedAction(action)
+                        } finally {
+                            unlockResult = lock.release(lockKey, acquired.leaseUntil)
+                            state.endLease()
+                        }
+                        val finalResult = if (stepResult.isError) stepResult else unlockResult and stepResult
+                        lock.checkOverrun(acquired, stepResult, unlockResult)
+                        finalResult.also(log::stepCompleted)
+                    }
+                }
             }
         }
-
-    private fun <R : Any> executeWithLease(acquired: AcquiredLease, action: () -> Try<R>): Try<R> {
-        var unlockResult: Result<Boolean>
-        state.beginLease(acquired.leaseUntil, acquired.deadlineNanos)
-        val stepResult = try {
-            log.stepStarted()
-            runProtectedAction(action)
-        } finally {
-            unlockResult = safeUnlock(acquired.leaseUntil)
-            state.endLease()
-        }
-        val finalResult = if (stepResult.isError) stepResult else unlockResult and stepResult
-        if (stepResult.stateStatusOrNull() != STALE) {
-            val checkedAtNanos = timeSource.nanoTime()
-            if (checkedAtNanos - acquired.deadlineNanos >= 0L) {
-                log.lockLeaseOverrun(acquired.leaseUntil, acquired.deadlineNanos, checkedAtNanos, stepResult, unlockResult.getOrNull())
-            }
-        }
-        return finalResult.also {
-            log.stepCompleted(it)
-        }
-    }
 
     private fun <R : Any> runProtectedAction(action: () -> Try<R>): Try<R> = try {
         action()
@@ -140,87 +143,6 @@ class ContextImpl internal constructor(
         Try.failure(wrapped)
     }
 
-    private fun safeUnlock(acquired: Long): Result<Boolean> = try {
-        unlock(acquired)
-    } catch (e: Exception) {
-        Result.failure(e)
-    }
-
-    private fun tryLock(): Result<AcquiredLease?> {
-        val lockKey = key + "timeout"
-        log.lockWaitStarted()
-        LeasePolicy.validateLease(state.leaseMs, timeSource.currentTimeMillis())
-        val waitTimeoutMs = lockWaitPolicy.resolveWaitTimeoutMs(state.leaseMs)
-        val waitDeadlineNanos = LeasePolicy.computeWaitDeadlineNanos(timeSource.nanoTime(), waitTimeoutMs)
-        var interrupted = false
-        var sleepMs = INITIAL_POLL_INTERVAL_MS
-
-        while (true) {
-            log.lockAttempt()
-            tryAcquireOnce(lockKey)?.let { return it }
-
-            val remainingNanos = waitDeadlineNanos - timeSource.nanoTime()
-            if (remainingNanos <= 0L) break
-
-            log.lockContentionWait()
-            val remainingMs = (remainingNanos + 999_999L) / 1_000_000L
-            val nextSleepMs = minOf(sleepMs, remainingMs)
-            sleepMs = minOf(sleepMs * 2L, MAX_POLL_INTERVAL_MS)
-
-            try {
-                Thread.sleep(nextSleepMs)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                interrupted = true
-                log.lockWaitInterrupted(e)
-                break
-            }
-        }
-
-        log.lockBlocked(waitTimeoutMs, interrupted)
-        return Result.success(null)
-    }
-
-    private fun tryAcquireOnce(lockKey: String): Result<AcquiredLease?>? {
-        val nowMillis = timeSource.currentTimeMillis()
-        val nowNanos = timeSource.nanoTime()
-        val leaseUntil = LeasePolicy.computeLeaseUntil(nowMillis, state.leaseMs)
-        val acquired = AcquiredLease(leaseUntil, LeasePolicy.computeDeadlineNanos(nowNanos, state.leaseMs))
-        return tryLockStep(lockKey, null, acquired, "lock_acquire") {
-            log.lockAcquired(leaseUntil)
-        } ?: tryLockStep(lockKey, lessThen(nowMillis), acquired, "lock_steal") {
-            log.lockStolenExpired(leaseUntil)
-        }
-    }
-
-    private inline fun tryLockStep(
-        lockKey: String,
-        expected: Any?,
-        acquired: AcquiredLease,
-        storeOp: String,
-        onAcquired: () -> Unit
-    ): Result<AcquiredLease?>? =
-        store.set(lockKey, expected to acquired.leaseUntil)
-            .logStoreFailure(storeOp, lockKey)
-            .fold(
-                onSuccess = {
-                    if (it) {
-                        onAcquired()
-                        Result.success(acquired)
-                    } else {
-                        null
-                    }
-                },
-                onFailure = Result.Companion::failure
-            )
-
-    private fun unlock(expected: Long): Result<Boolean> =
-        (key + "timeout").let { lockKey ->
-            store.set(lockKey, expected to null)
-                .logStoreFailure("lock_unlock", lockKey)
-                .onSuccess { released -> log.lockUnlockOutcome(expected, released) }
-        }
-
     private fun stepKey(stepId: StepId, attempt: Int? = state.call?.attempt) =
         "${state.call?.operationName}:${state.call?.operationId}:$attempt:${state.stepSuffix}:$stepId:"
 
@@ -229,9 +151,4 @@ class ContextImpl internal constructor(
         targetKey: String,
         targetStepId: StepId = state.stepId
     ): Result<T> = log.storeFailure(this, storeOp, targetKey, targetStepId)
-
-    private companion object {
-        const val INITIAL_POLL_INTERVAL_MS = 10L
-        const val MAX_POLL_INTERVAL_MS = 200L
-    }
 }
