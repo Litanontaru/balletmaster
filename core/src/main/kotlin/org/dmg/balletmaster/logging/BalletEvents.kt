@@ -91,14 +91,6 @@ internal class ExecutionLog(
 
     fun updateReplayMdc(isReplay: Boolean) = BalletMdc.updateReplay(isReplay)
 
-    // --- Timers ---
-
-    fun startLockTimer(): Long? = BalletLoggers.lock.startWarnTimer()
-
-    fun startStepTimer(): Long? = BalletLoggers.step.startDebugTimer()
-
-    fun startChainTimer(): Long? = BalletLoggers.step.startInfoTimer()
-
     // --- Store events ---
 
     fun <T> storeFailure(
@@ -112,40 +104,49 @@ internal class ExecutionLog(
 
     // --- Lock events ---
 
-    fun lockAcquired(leaseUntil: Long, startNanos: Long?, attempts: Int) =
+    fun lockWaitStarted() {
+        state.lockWaitStartNanos = BalletLoggers.lock.startWarnTimer()
+        state.lockAttempts = 0
+    }
+
+    fun lockAttempt() {
+        state.lockAttempts++
+    }
+
+    fun lockAcquired(leaseUntil: Long) =
         BalletLoggers.lock.traceEvent("lock.acquired") {
-            lockAcquireAttrs(leaseUntil, startNanos, attempts)
+            lockAcquireAttrs(leaseUntil)
         }
 
-    fun lockStolenExpired(leaseUntil: Long, startNanos: Long?, attempts: Int) =
+    fun lockStolenExpired(leaseUntil: Long) =
         BalletLoggers.lock.warnEvent("lock.stolen_expired") {
-            lockAcquireAttrs(leaseUntil, startNanos, attempts)
+            lockAcquireAttrs(leaseUntil)
         }
 
-    fun lockContentionWait(attemptNo: Int, startNanos: Long?) {
+    fun lockContentionWait() {
         BalletLoggers.lock.traceEvent("lock.contention_wait") {
             stepCorrelation()
-            attr("attemptNo", attemptNo)
-            attr("elapsedMs", elapsedMillis(startNanos))
+            attr("attemptNo", state.lockAttempts)
+            attr("elapsedMs", elapsedMillis(state.lockWaitStartNanos))
         }
     }
 
-    fun lockWaitInterrupted(error: InterruptedException, attempts: Int, startNanos: Long?) {
+    fun lockWaitInterrupted(error: InterruptedException) {
         BalletLoggers.lock.warnEvent("lock.wait_interrupted", error) {
             stepCorrelation()
-            attr("attempts", attempts)
-            attr("waitMs", elapsedMillis(startNanos))
+            attr("attempts", state.lockAttempts)
+            attr("waitMs", elapsedMillis(state.lockWaitStartNanos))
         }
     }
 
-    fun lockBlocked(waitTimeoutMs: Long, startNanos: Long?, attempts: Int, interrupted: Boolean) {
+    fun lockBlocked(waitTimeoutMs: Long, interrupted: Boolean) {
         BalletLoggers.lock.infoEvent("lock.blocked") {
             stepCorrelation()
             attr("status", BLOCKED)
             attr("leaseMs", state.leaseMs)
             attr("waitTimeoutMs", waitTimeoutMs)
-            attr("waitMs", elapsedMillis(startNanos))
-            attr("attempts", attempts)
+            attr("waitMs", elapsedMillis(state.lockWaitStartNanos))
+            attr("attempts", state.lockAttempts)
             attr("interrupted", interrupted)
         }
     }
@@ -192,6 +193,7 @@ internal class ExecutionLog(
     }
 
     fun stepStarted() {
+        state.stepStartNanos = BalletLoggers.step.startDebugTimer()
         BalletLoggers.step.debugEvent("step.started") {
             stepCorrelation()
             attr("leaseMs", state.leaseMs)
@@ -199,12 +201,12 @@ internal class ExecutionLog(
         }
     }
 
-    fun stepCompleted(result: Try<*>, startNanos: Long?) {
+    fun stepCompleted(result: Try<*>) {
         BalletLoggers.step.debugEvent("step.completed") {
             stepCorrelation()
             attr("outcome", result.outcomeLabel())
             attr("status", result.stateStatusOrNull())
-            attr("durationMs", elapsedMillis(startNanos))
+            attr("durationMs", elapsedMillis(state.stepStartNanos))
         }
     }
 
@@ -279,6 +281,7 @@ internal class ExecutionLog(
     // --- Chain events ---
 
     inline fun chainStarted(totalSteps: Int, stepsSummary: () -> String) {
+        state.chainStartNanos = BalletLoggers.step.startInfoTimer()
         if (totalSteps <= 0) return
         BalletLoggers.step.debugEvent("chain.started") {
             correlation(state.call)
@@ -287,27 +290,27 @@ internal class ExecutionLog(
         }
     }
 
-    fun chainStopped(executedSteps: Int, totalSteps: Int, result: Try<*>, startNanos: Long?) {
+    fun chainStopped(executedSteps: Int, totalSteps: Int, result: Try<*>) {
         BalletMdc.applyContext(state.call, state.stepId, state.stepSuffix)
         val status = result.stateStatusOrNull()
         if (status == SKIP) {
             BalletLoggers.step.debugEvent("chain.stopped") {
-                chainStoppedAttrs(executedSteps, totalSteps, result, status, startNanos)
+                chainStoppedAttrs(executedSteps, totalSteps, result, status)
             }
         } else {
             BalletLoggers.step.infoEvent("chain.stopped") {
-                chainStoppedAttrs(executedSteps, totalSteps, result, status, startNanos)
+                chainStoppedAttrs(executedSteps, totalSteps, result, status)
             }
         }
     }
 
-    fun chainCompleted(totalSteps: Int, startNanos: Long?) {
+    fun chainCompleted(totalSteps: Int) {
         if (totalSteps <= 0) return
         BalletMdc.applyContext(state.call, null, state.operationSuffix)
         BalletLoggers.step.debugEvent("chain.completed") {
             correlation(state.call)
             attr("stepsCount", totalSteps)
-            attr("durationMs", elapsedMillis(startNanos))
+            attr("durationMs", elapsedMillis(state.chainStartNanos))
         }
     }
 
@@ -316,12 +319,12 @@ internal class ExecutionLog(
     private fun LogAttrs.stepCorrelation() =
         correlation(state.call, state.stepId, state.stepSuffix)
 
-    private fun LogAttrs.lockAcquireAttrs(leaseUntil: Long, startNanos: Long?, attempts: Int) {
+    private fun LogAttrs.lockAcquireAttrs(leaseUntil: Long) {
         stepCorrelation()
         attr("leaseMs", state.leaseMs)
         attr("leaseUntil", leaseUntil)
-        attr("waitMs", elapsedMillis(startNanos))
-        attr("attempts", attempts)
+        attr("waitMs", elapsedMillis(state.lockWaitStartNanos))
+        attr("attempts", state.lockAttempts)
     }
 
     private fun LogAttrs.stepExceptionAttrs(phase: String, error: Exception) {
@@ -339,15 +342,14 @@ internal class ExecutionLog(
         executedSteps: Int,
         totalSteps: Int,
         result: Try<*>,
-        status: Any?,
-        startNanos: Long?
+        status: Any?
     ) {
         stepCorrelation()
         attr("executedSteps", executedSteps)
         attr("totalSteps", totalSteps)
         attr("outcome", result.outcomeLabel())
         attr("status", status)
-        attr("durationMs", elapsedMillis(startNanos))
+        attr("durationMs", elapsedMillis(state.chainStartNanos))
     }
 
     private fun logSkipped(event: String) {

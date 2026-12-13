@@ -16,6 +16,11 @@ internal class ExecutionState(
     var activeLeaseUntil: Long? = null
     var activeDeadlineNanos: Long? = null
 
+    var chainStartNanos: Long? = null
+    var stepStartNanos: Long? = null
+    var lockWaitStartNanos: Long? = null
+    var lockAttempts: Int = 0
+
     val operationSuffix: Any get() = call?.operationSuffix ?: ""
     val isReplay: Boolean get() = call?.isReplay ?: false
 
@@ -23,6 +28,9 @@ internal class ExecutionState(
         stepId = nextStepId
         stepSuffix = operationSuffix
         leaseMs = LeasePolicy.DEFAULT_LEASE
+        stepStartNanos = null
+        lockWaitStartNanos = null
+        lockAttempts = 0
     }
 
     fun beginLease(leaseUntil: Long, deadlineNanos: Long) {

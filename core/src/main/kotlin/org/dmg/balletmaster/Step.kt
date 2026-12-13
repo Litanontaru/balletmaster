@@ -89,7 +89,6 @@ class Step<T : Any> private constructor(
     }
 
     fun execute(): Try<T> = log.withChainMdc {
-        val startNanos = log.startChainTimer()
         val totalSteps = chain.steps.size
         log.chainStarted(totalSteps) { chain.steps.joinToString(",") { it.stepId.toString() } }
 
@@ -100,13 +99,13 @@ class Step<T : Any> private constructor(
             step.lease?.let(context::setLease)
             result = context.execute { step.actions.fold(result) { acc, action -> action(step.stepId, acc) } }
             if (!result.isSuccess) {
-                log.chainStopped(index + 1, totalSteps, result, startNanos)
+                log.chainStopped(index + 1, totalSteps, result)
                 break
             }
         }
 
         if (result.isSuccess) {
-            log.chainCompleted(totalSteps, startNanos)
+            log.chainCompleted(totalSteps)
         }
 
         @Suppress("UNCHECKED_CAST")

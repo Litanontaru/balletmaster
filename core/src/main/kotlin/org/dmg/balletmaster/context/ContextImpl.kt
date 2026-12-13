@@ -109,7 +109,6 @@ class ContextImpl internal constructor(
         }
 
     private fun <R : Any> executeWithLease(acquired: AcquiredLease, action: () -> Try<R>): Try<R> {
-        val startNanos = log.startStepTimer()
         var unlockResult: Result<Boolean>
         state.beginLease(acquired.leaseUntil, acquired.deadlineNanos)
         val stepResult = try {
@@ -127,7 +126,7 @@ class ContextImpl internal constructor(
             }
         }
         return finalResult.also {
-            log.stepCompleted(it, startNanos)
+            log.stepCompleted(it)
         }
     }
 
@@ -149,22 +148,21 @@ class ContextImpl internal constructor(
 
     private fun tryLock(): Result<AcquiredLease?> {
         val lockKey = key + "timeout"
-        val startNanos = log.startLockTimer()
+        log.lockWaitStarted()
         LeasePolicy.validateLease(state.leaseMs, timeSource.currentTimeMillis())
         val waitTimeoutMs = lockWaitPolicy.resolveWaitTimeoutMs(state.leaseMs)
         val waitDeadlineNanos = LeasePolicy.computeWaitDeadlineNanos(timeSource.nanoTime(), waitTimeoutMs)
-        var attempts = 0
         var interrupted = false
         var sleepMs = INITIAL_POLL_INTERVAL_MS
 
         while (true) {
-            attempts++
-            tryAcquireOnce(lockKey, startNanos, attempts)?.let { return it }
+            log.lockAttempt()
+            tryAcquireOnce(lockKey)?.let { return it }
 
             val remainingNanos = waitDeadlineNanos - timeSource.nanoTime()
             if (remainingNanos <= 0L) break
 
-            log.lockContentionWait(attempts, startNanos)
+            log.lockContentionWait()
             val remainingMs = (remainingNanos + 999_999L) / 1_000_000L
             val nextSleepMs = minOf(sleepMs, remainingMs)
             sleepMs = minOf(sleepMs * 2L, MAX_POLL_INTERVAL_MS)
@@ -174,24 +172,24 @@ class ContextImpl internal constructor(
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 interrupted = true
-                log.lockWaitInterrupted(e, attempts, startNanos)
+                log.lockWaitInterrupted(e)
                 break
             }
         }
 
-        log.lockBlocked(waitTimeoutMs, startNanos, attempts, interrupted)
+        log.lockBlocked(waitTimeoutMs, interrupted)
         return Result.success(null)
     }
 
-    private fun tryAcquireOnce(lockKey: String, startNanos: Long?, attempts: Int): Result<AcquiredLease?>? {
+    private fun tryAcquireOnce(lockKey: String): Result<AcquiredLease?>? {
         val nowMillis = timeSource.currentTimeMillis()
         val nowNanos = timeSource.nanoTime()
         val leaseUntil = LeasePolicy.computeLeaseUntil(nowMillis, state.leaseMs)
         val acquired = AcquiredLease(leaseUntil, LeasePolicy.computeDeadlineNanos(nowNanos, state.leaseMs))
         return tryLockStep(lockKey, null, acquired, "lock_acquire") {
-            log.lockAcquired(leaseUntil, startNanos, attempts)
+            log.lockAcquired(leaseUntil)
         } ?: tryLockStep(lockKey, lessThen(nowMillis), acquired, "lock_steal") {
-            log.lockStolenExpired(leaseUntil, startNanos, attempts)
+            log.lockStolenExpired(leaseUntil)
         }
     }
 
