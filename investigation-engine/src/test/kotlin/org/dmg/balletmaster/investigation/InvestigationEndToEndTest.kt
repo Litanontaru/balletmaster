@@ -12,6 +12,7 @@ import org.dmg.balletmaster.BalletMaster
 import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.context.CallContextManager
 import org.dmg.balletmaster.context.LeasePolicy
+import org.dmg.balletmaster.context.TimeSource
 import org.dmg.balletmaster.loki.LokiClientConfig
 import org.dmg.balletmaster.loki.LokiLogParser
 import org.dmg.balletmaster.loki.LokiOperationObservationSource
@@ -170,8 +171,13 @@ class InvestigationEndToEndTest {
     fun endToEndDiagnosesLeaseRaceAndContentionFromRealCoreLogs() {
         val store = InMemoryStore()
         val ccm = CallContextManager()
-        val nowClock = AtomicLong(10_000L)
-        val bm = BalletMaster(store, ccm, clock = nowClock::get)
+        val nowMillis = AtomicLong(10_000L)
+        val nowNanos = AtomicLong(1_000_000_000L)
+        val timeSource = object : TimeSource {
+            override fun currentTimeMillis(): Long = nowMillis.get()
+            override fun nanoTime(): Long = nowNanos.get()
+        }
+        val bm = BalletMaster(store, ccm, timeSource = timeSource)
 
         val w1Entered = CountDownLatch(1)
         val w1Release = CountDownLatch(1)
@@ -192,7 +198,8 @@ class InvestigationEndToEndTest {
         }
         w1.start()
         assertTrue(w1Entered.await(5, TimeUnit.SECONDS))
-        nowClock.set(10_000L + LeasePolicy.MIN_LEASE + 1L)
+        nowMillis.addAndGet(LeasePolicy.MIN_LEASE + 1L)
+        nowNanos.addAndGet((LeasePolicy.MIN_LEASE + 1L) * 1_000_000L)
 
         val w2 = Thread {
             try {
@@ -212,11 +219,14 @@ class InvestigationEndToEndTest {
         w1Release.countDown()
         w1.join(5000)
 
-        val probeClock = AtomicLong(nowClock.get())
+        val probeNanos = AtomicLong(nowNanos.get())
         val w3Bm = BalletMaster(
             store,
             ccm,
-            clock = { probeClock.getAndUpdate { t -> minOf(t + 500L, 15_000L) } }
+            timeSource = object : TimeSource {
+                override fun currentTimeMillis(): Long = nowMillis.get()
+                override fun nanoTime(): Long = probeNanos.getAndAdd(500_000_000L)
+            }
         )
         try {
             ccm.store("payFlow", "pay-race-1", isReplay = false, attempt = 0)
@@ -259,8 +269,13 @@ class InvestigationEndToEndTest {
     fun endToEndDiagnosesStaleCheckpointWithoutCompetitorFromRealCoreLogs() {
         val store = InMemoryStore()
         val ccm = CallContextManager()
-        val nowClock = AtomicLong(10_000L)
-        val bm = BalletMaster(store, ccm, clock = nowClock::get)
+        val nowMillis = AtomicLong(10_000L)
+        val nowNanos = AtomicLong(5_000_000_000L)
+        val timeSource = object : TimeSource {
+            override fun currentTimeMillis(): Long = nowMillis.get()
+            override fun nanoTime(): Long = nowNanos.get()
+        }
+        val bm = BalletMaster(store, ccm, timeSource = timeSource)
 
         ccm.store("payFlow", "pay-stale-1", isReplay = false, attempt = 0)
         try {
@@ -268,7 +283,8 @@ class InvestigationEndToEndTest {
                 .step(Steps.RESERVE_FUNDS)
                 .lease(LeasePolicy.MIN_LEASE)
                 .map { _, _ ->
-                    nowClock.set(10_000L + LeasePolicy.MIN_LEASE + 80L)
+                    nowMillis.addAndGet(LeasePolicy.MIN_LEASE + 80L)
+                    nowNanos.addAndGet((LeasePolicy.MIN_LEASE + 80L) * 1_000_000L)
                     "late-result"
                 }
                 .checkPoint()
@@ -303,7 +319,8 @@ class InvestigationEndToEndTest {
             staleFinding.evidence.any {
                 it.event == "step.checkpoint_stale" &&
                     it.attributes["leaseUntil"].toString() == "11000" &&
-                    it.attributes["checkedAt"].toString() == "11080"
+                    it.attributes["deadlineNanos"].toString() == "6000000000" &&
+                    it.attributes["checkedAtNanos"].toString() == "6080000000"
             }
         )
         assertTrue(staleFinding.evidence.any { it.event == "chain.stopped" && it.attributes["status"] == "STALE" })
@@ -312,17 +329,23 @@ class InvestigationEndToEndTest {
     @Test
     fun endToEndDiagnosesPostGateLeaseOverrunFromRealCoreLogs() {
         val delegate = InMemoryStore()
-        val nowClock = AtomicLong(10_000L)
+        val nowMillis = AtomicLong(10_000L)
+        val nowNanos = AtomicLong(5_000_000_000L)
+        val timeSource = object : TimeSource {
+            override fun currentTimeMillis(): Long = nowMillis.get()
+            override fun nanoTime(): Long = nowNanos.get()
+        }
         val slowOutputStore = object : Store by delegate {
             override fun set(key: String, value: Any?): Result<Boolean> {
                 if (key.endsWith(":output")) {
-                    nowClock.set(10_000L + LeasePolicy.MIN_LEASE + 45L)
+                    nowMillis.addAndGet(55L)
+                    nowNanos.addAndGet(55_000_000L)
                 }
                 return delegate.set(key, value)
             }
         }
         val ccm = CallContextManager()
-        val bm = BalletMaster(slowOutputStore, ccm, clock = nowClock::get)
+        val bm = BalletMaster(slowOutputStore, ccm, timeSource = timeSource)
 
         ccm.store("payFlow", "pay-overrun-1", isReplay = false, attempt = 0)
         try {
@@ -330,7 +353,8 @@ class InvestigationEndToEndTest {
                 .step(Steps.CAPTURE_PAYMENT)
                 .lease(LeasePolicy.MIN_LEASE)
                 .map { _, _ ->
-                    nowClock.set(10_000L + LeasePolicy.MIN_LEASE - 10L)
+                    nowMillis.addAndGet(LeasePolicy.MIN_LEASE - 10L)
+                    nowNanos.addAndGet((LeasePolicy.MIN_LEASE - 10L) * 1_000_000L)
                     "captured"
                 }
                 .checkPoint()
@@ -362,6 +386,7 @@ class InvestigationEndToEndTest {
         assertEquals(Confidence.HIGH, overrunFinding.confidence)
         assertEquals("CAPTURE_PAYMENT", overrunFinding.step)
         assertEquals("11000", overrunFinding.evidence.single().attributes["leaseUntil"].toString())
-        assertEquals("11045", overrunFinding.evidence.single().attributes["checkedAt"].toString())
+        assertEquals("6000000000", overrunFinding.evidence.single().attributes["deadlineNanos"].toString())
+        assertEquals("6045000000", overrunFinding.evidence.single().attributes["checkedAtNanos"].toString())
     }
 }

@@ -3,6 +3,8 @@ package org.dmg.balletmaster
 import org.dmg.balletmaster.context.CallContextManager
 import org.dmg.balletmaster.context.LeasePolicy
 import org.dmg.balletmaster.context.TechStatus
+import org.dmg.balletmaster.context.TestTimeSource
+import org.dmg.balletmaster.context.TimeSource
 import org.dmg.balletmaster.store.InMemoryStore
 import org.dmg.balletmaster.store.Store
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -55,8 +57,8 @@ class LeaseTest {
     fun stepLeaseAppliesPerStepWithoutLeakingToNextStep() {
         val callContextManager = CallContextManager()
         val store = InMemoryStore()
-        val now = AtomicLong(10_000L)
-        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
+        val timeSource = TestTimeSource(initialMillis = 10_000L)
+        val balletMaster = BalletMaster(store, callContextManager, timeSource = timeSource)
 
         callContextManager.store("leaseOp", "1", false, 0)
 
@@ -92,8 +94,8 @@ class LeaseTest {
     fun overriddenLeaseOnStepADoesNotLeakIntoStepBContention() {
         val callContextManager = CallContextManager()
         val store = InMemoryStore()
-        val now = AtomicLong(10_000L)
-        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
+        val timeSource = TestTimeSource(initialMillis = 10_000L)
+        val balletMaster = BalletMaster(store, callContextManager, timeSource = timeSource)
 
         val stepBEntered = CountDownLatch(1)
         val releaseStepB = CountDownLatch(1)
@@ -129,7 +131,7 @@ class LeaseTest {
 
         // STEP_B must use DEFAULT_LEASE (1000ms -> 11_000L), NOT STEP_A's 5000ms (15_000L).
         // Advancing past 11_000L (still well below 15_000L) allows worker2 to take over STEP_B.
-        now.set(10_000L + LeasePolicy.DEFAULT_LEASE + 1L)
+        timeSource.advanceMillis(LeasePolicy.DEFAULT_LEASE + 1L)
 
         callContextManager.store("leaseOp", "2", isReplay = false, attempt = 0)
         val worker2Result = try {
@@ -160,8 +162,8 @@ class LeaseTest {
     fun activeLeaseBlocksConcurrentWorkerUntilDeadlineExpires() {
         val callContextManager = CallContextManager()
         val store = InMemoryStore()
-        val now = AtomicLong(10_000L)
-        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
+        val timeSource = TestTimeSource(initialMillis = 10_000L)
+        val balletMaster = BalletMaster(store, callContextManager, timeSource = timeSource)
 
         val stepBEntered = CountDownLatch(1)
         val releaseStepB = CountDownLatch(1)
@@ -197,12 +199,14 @@ class LeaseTest {
         assertTrue(stepBEntered.await(5, TimeUnit.SECONDS))
 
         // Worker 2 probes STEP_B while Worker 1's 5000ms lease (until 15_000L) is still active.
-        // Advancing worker 2's clock from 11_001L past its own 1000ms deadline (12_001L) while staying < 15_000L.
-        val probeClock = AtomicLong(11_001L)
+        val probeNanos = AtomicLong(timeSource.nanoTime())
         val probeBalletMaster = BalletMaster(
             store,
             callContextManager,
-            clock = { probeClock.getAndUpdate { t -> minOf(t + 500L, 14_000L) } }
+            timeSource = object : TimeSource {
+                override fun currentTimeMillis(): Long = 11_001L
+                override fun nanoTime(): Long = probeNanos.getAndAdd(500_000_000L)
+            }
         )
 
         callContextManager.store("leaseOp", "2b", isReplay = false, attempt = 0)
@@ -233,8 +237,8 @@ class LeaseTest {
     fun expiredLeaseAllowsTakeoverWhenThatStepStalls() {
         val callContextManager = CallContextManager()
         val store = InMemoryStore()
-        val now = AtomicLong(10_000L)
-        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
+        val timeSource = TestTimeSource(initialMillis = 10_000L)
+        val balletMaster = BalletMaster(store, callContextManager, timeSource = timeSource)
 
         val stepAEntered = CountDownLatch(1)
         val releaseWorker1 = CountDownLatch(1)
@@ -264,7 +268,7 @@ class LeaseTest {
         worker1.start()
 
         assertTrue(stepAEntered.await(5, TimeUnit.SECONDS))
-        now.set(10_000L + LeasePolicy.MIN_LEASE + 1L)
+        timeSource.advanceMillis(LeasePolicy.MIN_LEASE + 1L)
 
         callContextManager.store("leaseOp", "3", isReplay = false, attempt = 0)
         val worker2Result = try {
@@ -294,8 +298,8 @@ class LeaseTest {
     fun minLeaseAndDefaultLeaseAreAccepted() {
         val callContextManager = CallContextManager()
         val store = InMemoryStore()
-        val now = AtomicLong(20_000L)
-        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
+        val timeSource = TestTimeSource(initialMillis = 20_000L)
+        val balletMaster = BalletMaster(store, callContextManager, timeSource = timeSource)
 
         callContextManager.store("leaseOp", "valid-boundaries", false, 0)
         try {
@@ -362,15 +366,18 @@ class LeaseTest {
         val balletMaster = BalletMaster(store, callContextManager)
 
         assertThrows(IllegalArgumentException::class.java) {
+            balletMaster.start().step(Steps.STEP_A).lease(LeasePolicy.MAX_LEASE + 1L)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
             balletMaster.start().step(Steps.STEP_A).lease(Long.MAX_VALUE)
         }
         assertThrows(IllegalArgumentException::class.java) {
             balletMaster.start().step(Steps.STEP_A).lease(Long.MAX_VALUE - 100L)
         }
 
-        // Also verify overflow when clock is near Long.MAX_VALUE with a valid MIN_LEASE
-        val nearMaxClock = AtomicLong(Long.MAX_VALUE - 500L)
-        val nearMaxBalletMaster = BalletMaster(store, callContextManager, clock = nearMaxClock::get)
+        // Also verify overflow when wall clock is near Long.MAX_VALUE with a valid MIN_LEASE
+        val nearMaxTimeSource = TestTimeSource(initialMillis = Long.MAX_VALUE - 500L)
+        val nearMaxBalletMaster = BalletMaster(store, callContextManager, timeSource = nearMaxTimeSource)
 
         callContextManager.store("leaseOp", "overflow-1", false, 0)
         try {
@@ -395,15 +402,15 @@ class LeaseTest {
 
         assertEquals(0, store.totalCalls(), "No Store operations must be executed when leaseUntil would overflow")
 
-        // Verify largest non-overflowing value strictly below Long.MAX_VALUE succeeds without wraparound
-        val safeMaxLease = Long.MAX_VALUE - 10_001L
-        val computed = LeasePolicy.computeLeaseUntil(now = 10_000L, lease = safeMaxLease)
-        assertEquals(Long.MAX_VALUE - 1L, computed)
-        assertTrue(computed > 10_000L)
+        // Verify MAX_LEASE succeeds for both wall-clock leaseUntil and monotonic deadlineNanos
+        val computedUntil = LeasePolicy.computeLeaseUntil(now = 10_000L, lease = LeasePolicy.MAX_LEASE)
+        assertEquals(10_000L + LeasePolicy.MAX_LEASE, computedUntil)
+        val computedDeadlineNanos = LeasePolicy.computeDeadlineNanos(startNanos = 1_000L, lease = LeasePolicy.MAX_LEASE)
+        assertTrue(computedDeadlineNanos - 1_000L > 0L)
 
         // Exact Long.MAX_VALUE boundary (un-expirable lock) is also rejected
         assertThrows(IllegalArgumentException::class.java) {
-            LeasePolicy.computeLeaseUntil(now = 10_000L, lease = Long.MAX_VALUE - 10_000L)
+            LeasePolicy.computeLeaseUntil(now = Long.MAX_VALUE - LeasePolicy.MIN_LEASE, lease = LeasePolicy.MIN_LEASE)
         }
     }
 }

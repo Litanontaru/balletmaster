@@ -174,7 +174,8 @@ internal object LockLog {
         suffix: Any,
         leaseMs: Long,
         leaseUntil: Long,
-        checkedAt: Long,
+        deadlineNanos: Long,
+        checkedAtNanos: Long,
         result: Try<*>,
         unlockReleased: Boolean?
     ) {
@@ -182,7 +183,8 @@ internal object LockLog {
             correlation(call, stepId, suffix)
             attr("leaseMs", leaseMs)
             attr("leaseUntil", leaseUntil)
-            attr("checkedAt", checkedAt)
+            attr("deadlineNanos", deadlineNanos)
+            attr("checkedAtNanos", checkedAtNanos)
             attr("outcome", result.outcomeLabel())
             attr("unlockReleased", unlockReleased)
         }
@@ -317,7 +319,8 @@ internal object StepLog {
         suppressedOutput: Try<*>,
         leaseMs: Long,
         leaseUntil: Long,
-        checkedAt: Long
+        deadlineNanos: Long,
+        checkedAtNanos: Long
     ) {
         BalletLoggers.step.warnEvent("step.checkpoint_stale") {
             correlation(context, stepId)
@@ -325,7 +328,8 @@ internal object StepLog {
             attr("suppressedOutcome", suppressedOutput.outcomeLabel())
             attr("leaseMs", leaseMs)
             attr("leaseUntil", leaseUntil)
-            attr("checkedAt", checkedAt)
+            attr("deadlineNanos", deadlineNanos)
+            attr("checkedAtNanos", checkedAtNanos)
         }
     }
 

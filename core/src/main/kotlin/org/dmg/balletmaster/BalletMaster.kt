@@ -2,6 +2,8 @@ package org.dmg.balletmaster
 
 import org.dmg.balletmaster.context.CallContextManager
 import org.dmg.balletmaster.context.ContextImpl
+import org.dmg.balletmaster.context.SystemTimeSource
+import org.dmg.balletmaster.context.TimeSource
 import org.dmg.balletmaster.state.StateConfig
 import org.dmg.balletmaster.state.StateConfigBuilder
 import org.dmg.balletmaster.state.StateConfigRepository
@@ -13,7 +15,7 @@ class BalletMaster(
     private val store: Store,
     private val callContextManager: CallContextManager,
     private val stateConfigRepository: StateConfigRepository = StoreStateConfigRepository(store),
-    private val clock: () -> Long = System::currentTimeMillis
+    private val timeSource: TimeSource = SystemTimeSource
 ) {
     fun start() =
         Step<Unit>(
@@ -22,7 +24,7 @@ class BalletMaster(
                 callContextManager::get,
                 callContextManager::off,
                 callContextManager::setSuffix,
-                clock
+                timeSource
             )
         )
 

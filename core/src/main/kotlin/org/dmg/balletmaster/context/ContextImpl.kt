@@ -15,7 +15,6 @@ import org.dmg.balletmaster.logging.stateStatusOrNull
 import org.dmg.balletmaster.store.Store
 import org.dmg.balletmaster.store.lessThen
 import org.dmg.balletmaster.util.and
-import java.lang.System.currentTimeMillis
 
 internal class StoreAccessException(override val cause: Throwable) : RuntimeException(cause)
 
@@ -24,14 +23,17 @@ class ContextImpl(
     private val callProvider: () -> CallContext?,
     private val off: () -> Unit,
     private val onSetSuffix: (Any) -> Unit = {},
-    private val clock: () -> Long = ::currentTimeMillis
+    private val timeSource: TimeSource = SystemTimeSource
 ) : InternalContext, LoggingContext {
+    private data class AcquiredLease(val leaseUntil: Long, val deadlineNanos: Long)
+
     private val call: CallContext? get() = callProvider()
 
     private var stepId: StepId = DefaultStep
     private var stepSuffix: Any = ""
     private var lease = LeasePolicy.DEFAULT_LEASE
     private var activeLeaseUntil: Long? = null
+    private var activeDeadlineNanos: Long? = null
 
     private val key: String get() = stepKey(stepId)
 
@@ -61,7 +63,7 @@ class ContextImpl(
     }
 
     override fun setLease(lease: Long) {
-        this.lease = LeasePolicy.validateLease(lease, clock())
+        this.lease = LeasePolicy.validateLease(lease, timeSource.currentTimeMillis())
     }
 
     override fun setSuffix(suffix: Any) {
@@ -77,10 +79,13 @@ class ContextImpl(
     override fun setOutput(value: Try<Any>): Result<Boolean> =
         (key + "output").let { store.set(it, value).logStoreFailure("set_output", it) }
 
-    override fun currentTime(): Long = clock()
+    override fun nanoTime(): Long = timeSource.nanoTime()
 
-    override fun leaseDeadline(): Long =
-        checkNotNull(activeLeaseUntil) { "No active lease deadline outside step execution" }
+    override fun leaseDeadlineNanos(): Long =
+        checkNotNull(activeDeadlineNanos) { "No active lease deadline outside step execution" }
+
+    override fun leaseUntil(): Long =
+        checkNotNull(activeLeaseUntil) { "No active lease outside step execution" }
 
     override fun leaseDuration(): Long = lease
 
@@ -102,26 +107,28 @@ class ContextImpl(
         BalletMdc.withStepContext(call, stepId, stepSuffix) {
             if (call == null) Try.state<R>(NO_CALL).also { StepLog.noCall(stepId) }
             else tryLock() and { acquired ->
-                if (acquired > 0L) executeWithLease(acquired, action) else Try.state(BLOCKED)
+                if (acquired != null) executeWithLease(acquired, action) else Try.state(BLOCKED)
             }
         }
 
-    private fun <R : Any> executeWithLease(acquired: Long, action: () -> Try<R>): Try<R> {
+    private fun <R : Any> executeWithLease(acquired: AcquiredLease, action: () -> Try<R>): Try<R> {
         val startNanos = StepLog.startTimer()
         var unlockResult: Result<Boolean>
-        activeLeaseUntil = acquired
+        activeLeaseUntil = acquired.leaseUntil
+        activeDeadlineNanos = acquired.deadlineNanos
         val stepResult = try {
             StepLog.stepStarted(call, stepId, stepSuffix, lease, isReplay())
             runProtectedAction(action)
         } finally {
-            unlockResult = safeUnlock(acquired)
+            unlockResult = safeUnlock(acquired.leaseUntil)
             activeLeaseUntil = null
+            activeDeadlineNanos = null
         }
         val finalResult = if (stepResult.isError) stepResult else unlockResult and stepResult
         if (stepResult.stateStatusOrNull() != STALE) {
-            val now = clock()
-            if (now >= acquired) {
-                LockLog.leaseOverrun(call, stepId, stepSuffix, lease, acquired, now, stepResult, unlockResult.getOrNull())
+            val checkedAtNanos = timeSource.nanoTime()
+            if (checkedAtNanos - acquired.deadlineNanos >= 0L) {
+                LockLog.leaseOverrun(call, stepId, stepSuffix, lease, acquired.leaseUntil, acquired.deadlineNanos, checkedAtNanos, stepResult, unlockResult.getOrNull())
             }
         }
         return finalResult.also {
@@ -145,14 +152,15 @@ class ContextImpl(
         Result.failure(e)
     }
 
-    private fun tryLock(): Result<Long> {
+    private fun tryLock(): Result<AcquiredLease?> {
         val lockKey = key + "timeout"
         val startNanos = LockLog.startTimer()
-        val deadline = LeasePolicy.computeLeaseUntil(clock(), lease)
+        LeasePolicy.validateLease(lease, timeSource.currentTimeMillis())
+        val waitDeadlineNanos = LeasePolicy.computeDeadlineNanos(timeSource.nanoTime(), lease)
         var attempts = 0
         var interrupted = false
 
-        while (clock() <= deadline) {
+        while (timeSource.nanoTime() - waitDeadlineNanos <= 0L) {
             attempts++
             tryAcquireOnce(lockKey, startNanos, attempts)?.let { return it }
             LockLog.contentionWait(call, stepId, stepSuffix, attempts, startNanos)
@@ -168,15 +176,17 @@ class ContextImpl(
         }
 
         LockLog.blocked(call, stepId, stepSuffix, lease, startNanos, attempts, interrupted)
-        return Result.success(0L)
+        return Result.success(null)
     }
 
-    private fun tryAcquireOnce(lockKey: String, startNanos: Long?, attempts: Int): Result<Long>? {
-        val now = clock()
-        val leaseUntil = LeasePolicy.computeLeaseUntil(now, lease)
-        return tryLockStep(lockKey, null, leaseUntil, "lock_acquire") {
+    private fun tryAcquireOnce(lockKey: String, startNanos: Long?, attempts: Int): Result<AcquiredLease?>? {
+        val nowMillis = timeSource.currentTimeMillis()
+        val nowNanos = timeSource.nanoTime()
+        val leaseUntil = LeasePolicy.computeLeaseUntil(nowMillis, lease)
+        val acquired = AcquiredLease(leaseUntil, LeasePolicy.computeDeadlineNanos(nowNanos, lease))
+        return tryLockStep(lockKey, null, acquired, "lock_acquire") {
             LockLog.acquired(call, stepId, stepSuffix, lease, leaseUntil, startNanos, attempts)
-        } ?: tryLockStep(lockKey, lessThen(now), leaseUntil, "lock_steal") {
+        } ?: tryLockStep(lockKey, lessThen(nowMillis), acquired, "lock_steal") {
             LockLog.stolenExpired(call, stepId, stepSuffix, lease, leaseUntil, startNanos, attempts)
         }
     }
@@ -184,17 +194,17 @@ class ContextImpl(
     private inline fun tryLockStep(
         lockKey: String,
         expected: Any?,
-        leaseUntil: Long,
+        acquired: AcquiredLease,
         storeOp: String,
         onAcquired: () -> Unit
-    ): Result<Long>? =
-        store.set(lockKey, expected to leaseUntil)
+    ): Result<AcquiredLease?>? =
+        store.set(lockKey, expected to acquired.leaseUntil)
             .logStoreFailure(storeOp, lockKey)
             .fold(
                 onSuccess = {
                     if (it) {
                         onAcquired()
-                        Result.success(leaseUntil)
+                        Result.success(acquired)
                     } else {
                         null
                     }

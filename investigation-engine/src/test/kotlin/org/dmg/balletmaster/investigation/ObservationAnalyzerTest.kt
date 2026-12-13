@@ -432,7 +432,8 @@ class ObservationAnalyzerTest {
                             "suppressedOutcome" to "SUCCESS",
                             "leaseMs" to 1000L,
                             "leaseUntil" to 11000L,
-                            "checkedAt" to 11120L
+                            "deadlineNanos" to 2_000_000_000L,
+                            "checkedAtNanos" to 2_120_000_000L
                         )
                     ),
                     obs(
@@ -454,7 +455,8 @@ class ObservationAnalyzerTest {
         assertTrue(finding.correlationComplete)
         assertEquals(2, finding.evidence.size)
         assertEquals(11000L, finding.evidence.first().attributes["leaseUntil"])
-        assertEquals(11120L, finding.evidence.first().attributes["checkedAt"])
+        assertEquals(2_000_000_000L, finding.evidence.first().attributes["deadlineNanos"])
+        assertEquals(2_120_000_000L, finding.evidence.first().attributes["checkedAtNanos"])
         assertEquals("SUCCESS", finding.evidence.first().attributes["suppressedOutcome"])
         assertTrue(finding.details.contains("does not require or imply a competing worker"))
     }
@@ -484,7 +486,13 @@ class ObservationAnalyzerTest {
                         2,
                         "step.checkpoint_stale",
                         "WARN",
-                        attributes = mapOf("status" to "STALE", "suppressedOutcome" to "FAILURE", "leaseUntil" to 11000L, "checkedAt" to 11050L)
+                        attributes = mapOf(
+                            "status" to "STALE",
+                            "suppressedOutcome" to "FAILURE",
+                            "leaseUntil" to 11000L,
+                            "deadlineNanos" to 2_000_000_000L,
+                            "checkedAtNanos" to 2_050_000_000L
+                        )
                     ),
                     obs(3, "chain.stopped", "INFO", attributes = mapOf("outcome" to "STATE", "status" to "STALE"))
                 )
@@ -510,7 +518,8 @@ class ObservationAnalyzerTest {
                         attributes = mapOf(
                             "leaseMs" to 1000L,
                             "leaseUntil" to 11000L,
-                            "checkedAt" to 11040L,
+                            "deadlineNanos" to 2_000_000_000L,
+                            "checkedAtNanos" to 2_040_000_000L,
                             "outcome" to "SUCCESS",
                             "unlockReleased" to true
                         )
@@ -526,7 +535,8 @@ class ObservationAnalyzerTest {
         assertEquals(FindingSeverity.MEDIUM, finding.severity)
         assertEquals(Confidence.HIGH, finding.confidence)
         assertEquals(11000L, finding.evidence.single().attributes["leaseUntil"])
-        assertEquals(11040L, finding.evidence.single().attributes["checkedAt"])
+        assertEquals(2_000_000_000L, finding.evidence.single().attributes["deadlineNanos"])
+        assertEquals(2_040_000_000L, finding.evidence.single().attributes["checkedAtNanos"])
         assertEquals(true, finding.evidence.single().attributes["unlockReleased"])
 
         val incomplete = ObservationAnalyzer.analyze(

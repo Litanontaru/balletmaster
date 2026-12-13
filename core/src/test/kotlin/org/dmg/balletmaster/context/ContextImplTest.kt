@@ -27,8 +27,8 @@ class ContextImplTest {
         store: Store,
         call: CallContext,
         leaseMs: Long,
-        clock: () -> Long = System::currentTimeMillis
-    ) = ContextImpl(store = store, callProvider = { call }, off = {}, clock = clock).apply {
+        timeSource: TimeSource = SystemTimeSource
+    ) = ContextImpl(store = store, callProvider = { call }, off = {}, timeSource = timeSource).apply {
         setStep(Steps.STEP_A)
         setLease(leaseMs)
     }
@@ -38,10 +38,10 @@ class ContextImplTest {
         val store = InMemoryStore()
         val call = CallContext("lockOp", "1", isReplay = false, attempt = 0)
         val lockKey = "lockOp:1:0::STEP_A:timeout"
-        val now = AtomicLong(10_000L)
+        val timeSource = TestTimeSource(initialMillis = 10_000L)
 
-        val staleContext = createContext(store, call, LeasePolicy.MIN_LEASE, clock = now::get)
-        val newContext = createContext(store, call, 5_000L, clock = now::get)
+        val staleContext = createContext(store, call, LeasePolicy.MIN_LEASE, timeSource = timeSource)
+        val newContext = createContext(store, call, 5_000L, timeSource = timeSource)
 
         val staleEntered = CountDownLatch(1)
         val releaseStale = CountDownLatch(1)
@@ -66,7 +66,7 @@ class ContextImplTest {
         assertEquals(10_000L + LeasePolicy.MIN_LEASE, staleLease)
 
         // Advance clock strictly past stale owner's lease expiration
-        now.set(staleLease!! + 1L)
+        timeSource.advanceMillis(LeasePolicy.MIN_LEASE + 1L)
 
         val newThread = Thread {
             newResult.set(newContext.execute {
@@ -80,7 +80,7 @@ class ContextImplTest {
         assertTrue(newAcquired.await(5, TimeUnit.SECONDS))
         val newLease = store.get<Long>(lockKey).getOrThrow()
         assertNotNull(newLease)
-        assertTrue(newLease!! > staleLease)
+        assertTrue(newLease!! > staleLease!!)
 
         // Let the stale thread finish and attempt unlock(staleLease) while newThread still holds the lock
         releaseStale.countDown()
@@ -90,12 +90,17 @@ class ContextImplTest {
         // The new owner's lock must remain intact in Store and continue blocking other workers
         assertEquals(newLease, store.get<Long>(lockKey).getOrThrow())
 
-        val probeClock = AtomicLong(now.get())
+        val probeMillis = AtomicLong(timeSource.currentTimeMillis())
+        val probeNanos = AtomicLong(timeSource.nanoTime())
+        val probeTimeSource = object : TimeSource {
+            override fun currentTimeMillis(): Long = probeMillis.get()
+            override fun nanoTime(): Long = probeNanos.getAndAdd(500_000_000L)
+        }
         val probingContext = createContext(
             store,
             call,
             LeasePolicy.MIN_LEASE,
-            clock = { probeClock.getAndUpdate { t -> minOf(t + 500L, newLease - 100L) } }
+            timeSource = probeTimeSource
         )
         val probeResult = probingContext.execute { Try.success("should-not-run") }
         assertEquals(Try.state<String>(BLOCKED), probeResult)
@@ -152,8 +157,8 @@ class ContextImplTest {
             }
         }
         val call = CallContext("validateOp", "1", isReplay = false, attempt = 0)
-        val now = AtomicLong(10_000L)
-        val context = ContextImpl(store = spyStore, callProvider = { call }, off = {}, clock = now::get).apply {
+        val timeSource = TestTimeSource(initialMillis = 10_000L)
+        val context = ContextImpl(store = spyStore, callProvider = { call }, off = {}, timeSource = timeSource).apply {
             setStep(Steps.STEP_A)
         }
 
@@ -162,18 +167,38 @@ class ContextImplTest {
         assertThrows(IllegalArgumentException::class.java) { context.setLease(-1L) }
         assertThrows(IllegalArgumentException::class.java) { context.setLease(LeasePolicy.MIN_LEASE - 1L) }
 
-        // Reject overflowing values at setLease time
+        // Reject values above MAX_LEASE and overflowing values at setLease time
+        assertThrows(IllegalArgumentException::class.java) { context.setLease(LeasePolicy.MAX_LEASE + 1L) }
         assertThrows(IllegalArgumentException::class.java) { context.setLease(Long.MAX_VALUE) }
-        assertThrows(IllegalArgumentException::class.java) { context.setLease(Long.MAX_VALUE - now.get()) }
+        assertThrows(IllegalArgumentException::class.java) { context.setLease(Long.MAX_VALUE - timeSource.currentTimeMillis()) }
 
-        // Accept valid MIN_LEASE when clock still has room, then advance clock to trigger overflow on execute()
-        now.set(Long.MAX_VALUE - 2_000L)
+        // Accept valid MIN_LEASE when clock still has room, then advance wall clock to trigger overflow on execute()
+        timeSource.setWallMillis(Long.MAX_VALUE - 2_000L)
         context.setLease(LeasePolicy.MIN_LEASE)
-        now.set(Long.MAX_VALUE - 500L)
+        timeSource.setWallMillis(Long.MAX_VALUE - 500L)
 
         assertThrows(IllegalArgumentException::class.java) {
             context.execute { Try.success("should-not-run") }
         }
         assertEquals(0, storeCalls.get(), "No Store operations must happen when lease validation or leaseUntil fails")
+    }
+
+    @Test
+    fun tryLockWaitLoopUsesMonotonicTimeAndDoesNotHangOnBackwardWallClockJump() {
+        val store = InMemoryStore()
+        val call = CallContext("waitMonoOp", "1", isReplay = false, attempt = 0)
+        val lockKey = "waitMonoOp:1:0::STEP_A:timeout"
+        store.set(lockKey, 100_000L)
+
+        val wallMillis = AtomicLong(10_000L)
+        val monoNanos = AtomicLong(5_000_000_000L)
+        val backwardWallSource = object : TimeSource {
+            override fun currentTimeMillis(): Long = wallMillis.addAndGet(-10_000L).coerceAtLeast(0L)
+            override fun nanoTime(): Long = monoNanos.getAndAdd(600_000_000L)
+        }
+
+        val ctx = createContext(store, call, LeasePolicy.MIN_LEASE, timeSource = backwardWallSource)
+        val result = ctx.execute { Try.success("should-block") }
+        assertEquals(Try.state<String>(BLOCKED), result)
     }
 }

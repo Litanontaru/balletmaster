@@ -57,6 +57,7 @@ class Step<T : Any> private constructor(
                     StepLog.skippedIdempotent(context, stepId)
                     Try.state(SKIP)
                 }
+
                 context.isReplay() -> replayOrExecute(stepId, input, next)
                 else -> executeMap(stepId, input, next)
             }
@@ -77,10 +78,10 @@ class Step<T : Any> private constructor(
             StepLog.checkpointBypassed(context, stepId, output)
             output
         } else {
-            val deadline = context.leaseDeadline()
-            val checkedAt = context.currentTime()
-            if (checkedAt >= deadline) {
-                StepLog.checkpointStale(context, stepId, output, context.leaseDuration(), deadline, checkedAt)
+            val deadlineNanos = context.leaseDeadlineNanos()
+            val checkedAtNanos = context.nanoTime()
+            if (checkedAtNanos - deadlineNanos >= 0L) {
+                StepLog.checkpointStale(context, stepId, output, context.leaseDuration(), context.leaseUntil(), deadlineNanos, checkedAtNanos)
                 Try.state(STALE)
             } else {
                 context.setOutput(output)

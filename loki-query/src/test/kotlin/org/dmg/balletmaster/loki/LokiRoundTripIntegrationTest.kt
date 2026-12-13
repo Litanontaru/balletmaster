@@ -12,6 +12,7 @@ import org.dmg.balletmaster.BalletMaster
 import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.context.CallContextManager
 import org.dmg.balletmaster.context.LeasePolicy
+import org.dmg.balletmaster.context.TimeSource
 import org.dmg.balletmaster.store.InMemoryStore
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.*
@@ -178,8 +179,13 @@ class LokiRoundTripIntegrationTest {
     fun roundTripScenario2LockBlockedAndContentionOnInfoLevel() {
         val store = InMemoryStore()
         val callContextManager = CallContextManager()
-        val nowClock = AtomicLong(10_000L)
-        val balletMaster = BalletMaster(store, callContextManager, clock = nowClock::get)
+        val nowMillis = AtomicLong(10_000L)
+        val nowNanos = AtomicLong(1_000_000_000L)
+        val timeSource = object : TimeSource {
+            override fun currentTimeMillis(): Long = nowMillis.get()
+            override fun nanoTime(): Long = nowNanos.get()
+        }
+        val balletMaster = BalletMaster(store, callContextManager, timeSource = timeSource)
 
         val stepAEntered = CountDownLatch(1)
         val releaseWorker1 = CountDownLatch(1)
@@ -207,7 +213,8 @@ class LokiRoundTripIntegrationTest {
         assertTrue(stepAEntered.await(5, TimeUnit.SECONDS))
 
         // Advance controllable clock strictly past worker1's lease expiration
-        nowClock.set(10_000L + LeasePolicy.MIN_LEASE + 1L)
+        nowMillis.addAndGet(LeasePolicy.MIN_LEASE + 1L)
+        nowNanos.addAndGet((LeasePolicy.MIN_LEASE + 1L) * 1_000_000L)
 
         // Worker 2 takes over the expired lock -> triggers lock.stolen_expired (WARN)
         val worker2 = Thread {
@@ -235,11 +242,14 @@ class LokiRoundTripIntegrationTest {
         worker1.join(5000)
 
         // Worker 3 attempts to acquire occupied lock -> triggers lock.blocked (INFO) and chain.stopped (INFO, outcome=STATE, status=BLOCKED)
-        val probeClock = AtomicLong(nowClock.get())
+        val probeNanos = AtomicLong(nowNanos.get())
         val worker3BalletMaster = BalletMaster(
             store,
             callContextManager,
-            clock = { probeClock.getAndUpdate { t -> minOf(t + 500L, 15_000L) } }
+            timeSource = object : TimeSource {
+                override fun currentTimeMillis(): Long = nowMillis.get()
+                override fun nanoTime(): Long = probeNanos.getAndAdd(500_000_000L)
+            }
         )
         try {
             callContextManager.store("lockFlow", "lock-55", isReplay = false, attempt = 0)

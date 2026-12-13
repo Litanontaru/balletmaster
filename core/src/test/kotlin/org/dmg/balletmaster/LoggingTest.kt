@@ -9,6 +9,8 @@ import org.dmg.balletmaster.context.CallContext
 import org.dmg.balletmaster.context.CallContextManager
 import org.dmg.balletmaster.context.ContextImpl
 import org.dmg.balletmaster.context.LeasePolicy
+import org.dmg.balletmaster.context.TestTimeSource
+import org.dmg.balletmaster.context.TimeSource
 import org.dmg.balletmaster.logging.BalletLoggers
 import org.dmg.balletmaster.logging.BalletMdc
 import org.dmg.balletmaster.logging.debugEvent
@@ -411,13 +413,13 @@ class LoggingTest {
     fun lockContentionBlockedStolenAndStaleUnlockAreLogged() {
         val store = InMemoryStore()
         val call = CallContext("lockLogOp", "1", isReplay = false, attempt = 0)
-        val now = AtomicLong(10_000L)
+        val timeSource = TestTimeSource(initialMillis = 10_000L)
 
-        val staleCtx = ContextImpl(store, { call }, {}, clock = now::get).apply {
+        val staleCtx = ContextImpl(store, { call }, {}, timeSource = timeSource).apply {
             setStep(Steps.STEP_A)
             setLease(LeasePolicy.MIN_LEASE)
         }
-        val newCtx = ContextImpl(store, { call }, {}, clock = now::get).apply {
+        val newCtx = ContextImpl(store, { call }, {}, timeSource = timeSource).apply {
             setStep(Steps.STEP_A)
             setLease(5_000L)
         }
@@ -438,7 +440,7 @@ class LoggingTest {
         assertTrue(staleEntered.await(5, TimeUnit.SECONDS))
 
         val staleLease = store.get<Long>("lockLogOp:1:0::STEP_A:timeout").getOrThrow()!!
-        now.set(staleLease + 1L)
+        timeSource.advanceMillis(LeasePolicy.MIN_LEASE + 1L)
 
         val newThread = Thread {
             newCtx.execute {
@@ -453,13 +455,15 @@ class LoggingTest {
         releaseStale.countDown()
         staleThread.join(5000)
 
-        val newLease = store.get<Long>("lockLogOp:1:0::STEP_A:timeout").getOrThrow()!!
-        val probeClock = AtomicLong(now.get())
+        val probeNanos = AtomicLong(timeSource.nanoTime())
         val probeCtx = ContextImpl(
             store,
             { call },
             {},
-            clock = { probeClock.getAndUpdate { t -> minOf(t + 500L, newLease - 100L) } }
+            timeSource = object : TimeSource {
+                override fun currentTimeMillis(): Long = timeSource.currentTimeMillis()
+                override fun nanoTime(): Long = probeNanos.getAndAdd(500_000_000L)
+            }
         ).apply {
             setStep(Steps.STEP_A)
             setLease(LeasePolicy.MIN_LEASE)
@@ -1245,9 +1249,9 @@ class LoggingTest {
         val lockCall = CallContext("infoOp", "lock-1", isReplay = false, attempt = 0)
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
-        val holderClock = AtomicLong(10_000L)
+        val holderTime = TestTimeSource(initialMillis = 10_000L)
         val holder = Thread {
-            ContextImpl(store, { lockCall }, {}, clock = holderClock::get).apply {
+            ContextImpl(store, { lockCall }, {}, timeSource = holderTime).apply {
                 setStep(Steps.STEP_A)
                 setLease(5_000L)
             }.execute {
@@ -1259,11 +1263,14 @@ class LoggingTest {
         holder.start()
         assertTrue(entered.await(5, TimeUnit.SECONDS))
         try {
-            val probeClock = AtomicLong(10_000L)
+            val probeNanos = AtomicLong(1_000_000_000L)
             val probeBalletMaster = BalletMaster(
                 store,
                 callContextManager,
-                clock = { probeClock.getAndUpdate { t -> minOf(t + 500L, 14_000L) } }
+                timeSource = object : TimeSource {
+                    override fun currentTimeMillis(): Long = 10_000L
+                    override fun nanoTime(): Long = probeNanos.getAndAdd(500_000_000L)
+                }
             )
             callContextManager.store("infoOp", "lock-1", isReplay = false, attempt = 0)
             val blockedRes = probeBalletMaster.start()
@@ -1295,8 +1302,9 @@ class LoggingTest {
         sdkLogger.level = Level.INFO
         val store = InMemoryStore()
         val callContextManager = CallContextManager()
-        val now = AtomicLong(10_000L)
-        val balletMaster = BalletMaster(store, callContextManager, clock = now::get)
+        val startNanos = 5_000_000_000L
+        val timeSource = TestTimeSource(initialMillis = 10_000L, initialNanos = startNanos)
+        val balletMaster = BalletMaster(store, callContextManager, timeSource = timeSource)
 
         callContextManager.store("staleLogOp", "s-1", isReplay = false, attempt = 0)
         try {
@@ -1304,7 +1312,7 @@ class LoggingTest {
                 .step(Steps.STEP_A)
                 .lease(LeasePolicy.MIN_LEASE)
                 .map { _, _ ->
-                    now.set(10_000L + LeasePolicy.MIN_LEASE + 75L)
+                    timeSource.advanceMillis(LeasePolicy.MIN_LEASE + 75L)
                     "too-late"
                 }
                 .checkPoint()
@@ -1317,11 +1325,13 @@ class LoggingTest {
         val staleEvents = events("step.checkpoint_stale", Level.WARN)
         assertEquals(1, staleEvents.size)
         val staleAttrs = staleEvents[0].attrs()
+        val expectedDeadlineNanos = startNanos + LeasePolicy.MIN_LEASE * 1_000_000L
         assertEquals("STALE", staleAttrs["status"])
         assertEquals("SUCCESS", staleAttrs["suppressedOutcome"])
         assertEquals(LeasePolicy.MIN_LEASE, staleAttrs["leaseMs"])
         assertEquals(10_000L + LeasePolicy.MIN_LEASE, staleAttrs["leaseUntil"])
-        assertEquals(10_000L + LeasePolicy.MIN_LEASE + 75L, staleAttrs["checkedAt"])
+        assertEquals(expectedDeadlineNanos, staleAttrs["deadlineNanos"])
+        assertEquals(expectedDeadlineNanos + 75_000_000L, staleAttrs["checkedAtNanos"])
         assertFalse(staleAttrs.containsKey("overrunMs"))
         assertEquals(BalletLoggers.STEP, staleEvents[0].loggerName)
 
@@ -1338,7 +1348,8 @@ class LoggingTest {
     fun staleSuppressingFailureAndUnlockErrorLogAllDiagnosticSignals() {
         sdkLogger.level = Level.INFO
         val delegate = InMemoryStore()
-        val now = AtomicLong(10_000L)
+        val startNanos = 6_000_000_000L
+        val timeSource = TestTimeSource(initialMillis = 10_000L, initialNanos = startNanos)
         val failingUnlockStore = object : Store by delegate {
             override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> =
                 if (key.endsWith(":timeout") && valueChange.second == null) {
@@ -1348,7 +1359,7 @@ class LoggingTest {
                 }
         }
         val callContextManager = CallContextManager()
-        val balletMaster = BalletMaster(failingUnlockStore, callContextManager, clock = now::get)
+        val balletMaster = BalletMaster(failingUnlockStore, callContextManager, timeSource = timeSource)
 
         callContextManager.store("staleFailLogOp", "sf-1", isReplay = false, attempt = 0)
         try {
@@ -1356,7 +1367,7 @@ class LoggingTest {
                 .step(Steps.STEP_A)
                 .lease(LeasePolicy.MIN_LEASE)
                 .map { _, _ ->
-                    now.set(10_000L + LeasePolicy.MIN_LEASE + 20L)
+                    timeSource.advanceMillis(LeasePolicy.MIN_LEASE + 20L)
                     throw IllegalArgumentException("business failure")
                 }
                 .checkPoint()
@@ -1372,9 +1383,11 @@ class LoggingTest {
 
         val staleEvents = events("step.checkpoint_stale", Level.WARN)
         assertEquals(1, staleEvents.size)
+        val expectedDeadlineNanos = startNanos + LeasePolicy.MIN_LEASE * 1_000_000L
         assertEquals("FAILURE", staleEvents[0].attrs()["suppressedOutcome"])
         assertEquals(10_000L + LeasePolicy.MIN_LEASE, staleEvents[0].attrs()["leaseUntil"])
-        assertEquals(10_000L + LeasePolicy.MIN_LEASE + 20L, staleEvents[0].attrs()["checkedAt"])
+        assertEquals(expectedDeadlineNanos, staleEvents[0].attrs()["deadlineNanos"])
+        assertEquals(expectedDeadlineNanos + 20_000_000L, staleEvents[0].attrs()["checkedAtNanos"])
 
         val storeErrors = events("store.error", Level.ERROR)
         assertEquals(1, storeErrors.size)
@@ -1389,11 +1402,12 @@ class LoggingTest {
     fun postGateOverrunAndNonCheckpointedOverrunLogLeaseOverrunWarningOnInfo() {
         sdkLogger.level = Level.INFO
         val delegate = InMemoryStore()
-        val now = AtomicLong(10_000L)
+        val firstStartNanos = 7_000_000_000L
+        val timeSource = TestTimeSource(initialMillis = 10_000L, initialNanos = firstStartNanos)
         val slowOutputStore = object : Store by delegate {
             override fun set(key: String, value: Any?): Result<Boolean> {
                 if (key.endsWith(":output")) {
-                    now.set(10_000L + LeasePolicy.MIN_LEASE + 35L)
+                    timeSource.advanceMillis(40L)
                 }
                 return delegate.set(key, value)
             }
@@ -1403,12 +1417,12 @@ class LoggingTest {
         // 1. Post-gate overrun during setOutput()
         callContextManager.store("overrunOp", "ov-1", isReplay = false, attempt = 0)
         try {
-            val res = BalletMaster(slowOutputStore, callContextManager, clock = now::get)
+            val res = BalletMaster(slowOutputStore, callContextManager, timeSource = timeSource)
                 .start()
                 .step(Steps.STEP_A)
                 .lease(LeasePolicy.MIN_LEASE)
                 .map { _, _ ->
-                    now.set(10_000L + LeasePolicy.MIN_LEASE - 5L)
+                    timeSource.advanceMillis(LeasePolicy.MIN_LEASE - 5L)
                     "committed"
                 }
                 .checkPoint()
@@ -1419,15 +1433,17 @@ class LoggingTest {
         }
 
         // 2. Step without checkPoint() exceeding lease
-        now.set(20_000L)
+        val secondStartNanos = 20_000_000_000L
+        timeSource.setWallMillis(20_000L)
+        timeSource.setMonoNanos(secondStartNanos)
         callContextManager.store("overrunOp", "ov-2", isReplay = false, attempt = 0)
         try {
-            val res = BalletMaster(delegate, callContextManager, clock = now::get)
+            val res = BalletMaster(delegate, callContextManager, timeSource = timeSource)
                 .start()
                 .step(Steps.STEP_B)
                 .lease(LeasePolicy.MIN_LEASE)
                 .map { _, _ ->
-                    now.set(20_000L + LeasePolicy.MIN_LEASE + 90L)
+                    timeSource.advanceMillis(LeasePolicy.MIN_LEASE + 90L)
                     "no-cp-done"
                 }
                 .execute()
@@ -1441,17 +1457,21 @@ class LoggingTest {
         assertTrue(overruns.all { it.loggerName == BalletLoggers.LOCK })
 
         val postGateAttrs = overruns[0].attrs()
+        val firstDeadlineNanos = firstStartNanos + LeasePolicy.MIN_LEASE * 1_000_000L
         assertEquals("ov-1", postGateAttrs[BalletMdc.OPERATION_ID])
         assertEquals(10_000L + LeasePolicy.MIN_LEASE, postGateAttrs["leaseUntil"])
-        assertEquals(10_000L + LeasePolicy.MIN_LEASE + 35L, postGateAttrs["checkedAt"])
+        assertEquals(firstDeadlineNanos, postGateAttrs["deadlineNanos"])
+        assertEquals(firstDeadlineNanos + 35_000_000L, postGateAttrs["checkedAtNanos"])
         assertFalse(postGateAttrs.containsKey("overrunMs"))
         assertEquals("SUCCESS", postGateAttrs["outcome"])
         assertEquals(true, postGateAttrs["unlockReleased"])
 
         val noCpAttrs = overruns[1].attrs()
+        val secondDeadlineNanos = secondStartNanos + LeasePolicy.MIN_LEASE * 1_000_000L
         assertEquals("ov-2", noCpAttrs[BalletMdc.OPERATION_ID])
         assertEquals(20_000L + LeasePolicy.MIN_LEASE, noCpAttrs["leaseUntil"])
-        assertEquals(20_000L + LeasePolicy.MIN_LEASE + 90L, noCpAttrs["checkedAt"])
+        assertEquals(secondDeadlineNanos, noCpAttrs["deadlineNanos"])
+        assertEquals(secondDeadlineNanos + 90_000_000L, noCpAttrs["checkedAtNanos"])
         assertFalse(noCpAttrs.containsKey("overrunMs"))
         assertEquals("SUCCESS", noCpAttrs["outcome"])
         assertEquals(true, noCpAttrs["unlockReleased"])
