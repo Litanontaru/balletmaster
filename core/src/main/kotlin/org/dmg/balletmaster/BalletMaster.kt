@@ -2,6 +2,7 @@ package org.dmg.balletmaster
 
 import org.dmg.balletmaster.context.CallContextManager
 import org.dmg.balletmaster.context.ContextImpl
+import org.dmg.balletmaster.context.ExecutionState
 import org.dmg.balletmaster.context.LockWaitPolicy
 import org.dmg.balletmaster.context.SystemTimeSource
 import org.dmg.balletmaster.context.TimeSource
@@ -19,17 +20,11 @@ class BalletMaster(
     private val timeSource: TimeSource = SystemTimeSource,
     private val lockWaitPolicy: LockWaitPolicy = LockWaitPolicy.DEFAULT
 ) {
-    fun start() =
-        Step<Unit>(
-            ContextImpl(
-                store,
-                callContextManager::get,
-                callContextManager::off,
-                callContextManager::setSuffix,
-                timeSource,
-                lockWaitPolicy
-            )
-        )
+    fun start(): Step<Unit> {
+        val state = ExecutionState(callContextManager::get)
+        val context = ContextImpl(store, state, callContextManager::off, callContextManager::setSuffix, timeSource, lockWaitPolicy)
+        return Step(context)
+    }
 
     fun <S : StepId, STATE : Any> defineStates(
         operationName: String,
