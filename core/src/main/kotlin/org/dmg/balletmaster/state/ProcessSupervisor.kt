@@ -2,6 +2,7 @@ package org.dmg.balletmaster.state
 
 import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.Try
+import org.dmg.balletmaster.context.StepStorage
 import org.dmg.balletmaster.logging.StateLog
 import org.dmg.balletmaster.logging.logStoreError
 import org.dmg.balletmaster.store.Store
@@ -69,7 +70,7 @@ class ProcessSupervisor(
         attempt: Int,
         suffix: Any,
         stepId: StepId
-    ): Boolean = "$operationName:$operationId:$attempt:$suffix:$stepId:output".let { key ->
+    ): Boolean = StepStorage.outputKey(operationName, operationId, attempt, suffix, stepId).let { key ->
         store.get<Try<*>>(key)
             .logStoreError(operationName, operationId, attempt, suffix, stepId, "supervisor_step_check", key)
             .getOrElse { throw SupervisorStoreReadException(it) }
