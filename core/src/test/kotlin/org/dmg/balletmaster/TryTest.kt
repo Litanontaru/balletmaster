@@ -84,7 +84,7 @@ class TryTest {
             invoked = true
             Try.success("ok")
         }
-        val afterAlso = error also { invoked = true }
+        val afterOnSuccess = error onSuccess { invoked = true }
         val afterMap = error map {
             invoked = true
             Try.success("ok")
@@ -96,13 +96,24 @@ class TryTest {
 
         assertFalse(invoked)
         assertEquals(error, afterThen)
-        assertEquals(error, afterAlso)
+        assertEquals(error, afterOnSuccess)
         assertEquals(error, afterMap)
         assertEquals(error, afterAnd)
         assertTrue(afterThen.isError)
-        assertTrue(afterAlso.isError)
+        assertTrue(afterOnSuccess.isError)
         assertTrue(afterMap.isError)
         assertTrue(afterAnd.isError)
+
+        // Verify onSuccess invokes action on Success and kotlin.also works without shadowing on Error
+        var seenSuccess: String? = null
+        val successResult = Try.success("ok") onSuccess { seenSuccess = it }
+        assertEquals("ok", seenSuccess)
+        assertEquals(Try.success("ok"), successResult)
+
+        var kotlinAlsoCalled = false
+        val afterKotlinAlso = error.also { kotlinAlsoCalled = true }
+        assertTrue(kotlinAlsoCalled)
+        assertEquals(error, afterKotlinAlso)
     }
 
     @Test

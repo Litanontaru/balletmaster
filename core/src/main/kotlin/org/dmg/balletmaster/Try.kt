@@ -66,7 +66,7 @@ class Try<out T>(private val value: Any?) : Serializable {
     }
 }
 
-infix fun <T> Try<T>.also(action: (T) -> Unit): Try<T> = then {
+infix fun <T> Try<T>.onSuccess(action: (T) -> Unit): Try<T> = then {
     action(it)
     Try.success(it)
 }

@@ -1,6 +1,6 @@
 package org.dmg.balletmaster.store
 
-import org.dmg.balletmaster.context.StepStatus
+import org.dmg.balletmaster.context.TechStatus
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
@@ -62,14 +62,14 @@ class ValueTest {
 
     @Test
     fun notEvaluateWithValue() {
-        val notDone = !StepStatus.DONE
+        val notSkip = !TechStatus.SKIP
 
-        // Matches values that are not StepStatus.DONE
-        assertTrue(notDone.evaluate(StepStatus.EXCEPTION))
-        assertTrue(notDone.evaluate("SOME_OTHER_STATUS"))
+        // Matches values that are not TechStatus.SKIP
+        assertTrue(notSkip.evaluate(TechStatus.BLOCKED))
+        assertTrue(notSkip.evaluate("SOME_OTHER_STATUS"))
 
-        // Does not match StepStatus.DONE
-        assertFalse(notDone.evaluate(StepStatus.DONE))
+        // Does not match TechStatus.SKIP
+        assertFalse(notSkip.evaluate(TechStatus.SKIP))
     }
 
     @Test
@@ -92,22 +92,22 @@ class ValueTest {
 
     @Test
     fun notEqualsAndHashCode() {
-        val notDone1 = !StepStatus.DONE
-        val notDone2 = Not(StepStatus.DONE)
-        val notException = !StepStatus.EXCEPTION
+        val notSkip1 = !TechStatus.SKIP
+        val notSkip2 = Not(TechStatus.SKIP)
+        val notBlocked = !TechStatus.BLOCKED
 
-        assertEquals(notDone1, notDone2)
-        assertEquals(notDone1.hashCode(), notDone2.hashCode())
-        assertNotEquals(notDone1, notException)
-        assertEquals("!DONE", notDone1.toString())
+        assertEquals(notSkip1, notSkip2)
+        assertEquals(notSkip1.hashCode(), notSkip2.hashCode())
+        assertNotEquals(notSkip1, notBlocked)
+        assertEquals("!SKIP", notSkip1.toString())
     }
 
     @Test
     fun notInStoreAccept() {
-        val notDone = !StepStatus.DONE
+        val notSkip = !TechStatus.SKIP
 
-        assertTrue(notDone accept StepStatus.EXCEPTION)
-        assertFalse(notDone accept StepStatus.DONE)
-        assertFalse(notDone accept null)
+        assertTrue(notSkip accept TechStatus.BLOCKED)
+        assertFalse(notSkip accept TechStatus.SKIP)
+        assertFalse(notSkip accept null)
     }
 }
