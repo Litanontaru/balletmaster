@@ -2,8 +2,7 @@ package org.dmg.balletmaster.logging
 
 import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.Try
-import org.dmg.balletmaster.context.CallContext
-import org.dmg.balletmaster.context.InternalContext
+import org.dmg.balletmaster.context.ExecutionState
 import org.dmg.balletmaster.context.TechStatus.BLOCKED
 import org.dmg.balletmaster.context.TechStatus.NO_CALL
 import org.dmg.balletmaster.context.TechStatus.SKIP
@@ -27,16 +26,6 @@ internal fun <T> Result<T>.logStoreError(
     targetKey: String
 ): Result<T> = logStoreFailure(storeOp, targetKey) {
     attr(BalletMdc.OPERATION, operationName)
-}
-
-internal fun <T> Result<T>.logStoreError(
-    call: CallContext?,
-    stepId: StepId,
-    suffix: Any,
-    storeOp: String,
-    targetKey: String
-): Result<T> = logStoreFailure(storeOp, targetKey) {
-    correlation(call, stepId, suffix)
 }
 
 internal fun <T> Result<T>.logStoreError(
@@ -85,70 +74,75 @@ internal object StateLog {
     }
 }
 
-internal object LockLog {
-    fun startTimer(): Long? = BalletLoggers.lock.startWarnTimer()
+/**
+ * Execution-scoped SDK event logger reading correlation and lease metadata
+ * directly from the shared [ExecutionState].
+ */
+internal class ExecutionLog(
+    @PublishedApi internal val state: ExecutionState
+) {
+    // --- MDC helpers ---
 
-    fun acquired(
-        call: CallContext?,
-        stepId: StepId,
-        suffix: Any,
-        leaseMs: Long,
-        leaseUntil: Long,
-        startNanos: Long?,
-        attempts: Int
-    ) = BalletLoggers.lock.traceEvent("lock.acquired") {
-        lockAcquireAttrs(call, stepId, suffix, leaseMs, leaseUntil, startNanos, attempts)
+    inline fun <T> withChainMdc(block: () -> T): T =
+        BalletMdc.withChainContext(state.call, block)
+
+    inline fun <T> withStepMdc(block: () -> T): T =
+        BalletMdc.withStepContext(state.call, state.stepId, state.stepSuffix, block)
+
+    fun updateReplayMdc(isReplay: Boolean) = BalletMdc.updateReplay(isReplay)
+
+    // --- Timers ---
+
+    fun startLockTimer(): Long? = BalletLoggers.lock.startWarnTimer()
+
+    fun startStepTimer(): Long? = BalletLoggers.step.startDebugTimer()
+
+    fun startChainTimer(): Long? = BalletLoggers.step.startInfoTimer()
+
+    // --- Store events ---
+
+    fun <T> storeFailure(
+        result: Result<T>,
+        storeOp: String,
+        targetKey: String,
+        targetStepId: StepId = state.stepId
+    ): Result<T> = result.logStoreFailure(storeOp, targetKey) {
+        correlation(state.call, targetStepId, state.stepSuffix)
     }
 
-    fun stolenExpired(
-        call: CallContext?,
-        stepId: StepId,
-        suffix: Any,
-        leaseMs: Long,
-        leaseUntil: Long,
-        startNanos: Long?,
-        attempts: Int
-    ) = BalletLoggers.lock.warnEvent("lock.stolen_expired") {
-        lockAcquireAttrs(call, stepId, suffix, leaseMs, leaseUntil, startNanos, attempts)
-    }
+    // --- Lock events ---
 
-    fun contentionWait(call: CallContext?, stepId: StepId, suffix: Any, attemptNo: Int, startNanos: Long?) {
+    fun lockAcquired(leaseUntil: Long, startNanos: Long?, attempts: Int) =
+        BalletLoggers.lock.traceEvent("lock.acquired") {
+            lockAcquireAttrs(leaseUntil, startNanos, attempts)
+        }
+
+    fun lockStolenExpired(leaseUntil: Long, startNanos: Long?, attempts: Int) =
+        BalletLoggers.lock.warnEvent("lock.stolen_expired") {
+            lockAcquireAttrs(leaseUntil, startNanos, attempts)
+        }
+
+    fun lockContentionWait(attemptNo: Int, startNanos: Long?) {
         BalletLoggers.lock.traceEvent("lock.contention_wait") {
-            correlation(call, stepId, suffix)
+            stepCorrelation()
             attr("attemptNo", attemptNo)
             attr("elapsedMs", elapsedMillis(startNanos))
         }
     }
 
-    fun waitInterrupted(
-        call: CallContext?,
-        stepId: StepId,
-        suffix: Any,
-        error: InterruptedException,
-        attempts: Int,
-        startNanos: Long?
-    ) {
+    fun lockWaitInterrupted(error: InterruptedException, attempts: Int, startNanos: Long?) {
         BalletLoggers.lock.warnEvent("lock.wait_interrupted", error) {
-            correlation(call, stepId, suffix)
+            stepCorrelation()
             attr("attempts", attempts)
             attr("waitMs", elapsedMillis(startNanos))
         }
     }
 
-    fun blocked(
-        call: CallContext?,
-        stepId: StepId,
-        suffix: Any,
-        leaseMs: Long,
-        waitTimeoutMs: Long,
-        startNanos: Long?,
-        attempts: Int,
-        interrupted: Boolean
-    ) {
+    fun lockBlocked(waitTimeoutMs: Long, startNanos: Long?, attempts: Int, interrupted: Boolean) {
         BalletLoggers.lock.infoEvent("lock.blocked") {
-            correlation(call, stepId, suffix)
+            stepCorrelation()
             attr("status", BLOCKED)
-            attr("leaseMs", leaseMs)
+            attr("leaseMs", state.leaseMs)
             attr("waitTimeoutMs", waitTimeoutMs)
             attr("waitMs", elapsedMillis(startNanos))
             attr("attempts", attempts)
@@ -156,25 +150,21 @@ internal object LockLog {
         }
     }
 
-    fun unlockOutcome(call: CallContext?, stepId: StepId, suffix: Any, expectedLeaseUntil: Long, released: Boolean) {
+    fun lockUnlockOutcome(expectedLeaseUntil: Long, released: Boolean) {
         if (released) {
             BalletLoggers.lock.traceEvent("lock.released") {
-                correlation(call, stepId, suffix)
+                stepCorrelation()
                 attr("leaseUntil", expectedLeaseUntil)
             }
         } else {
             BalletLoggers.lock.warnEvent("lock.stale_unlock_skipped") {
-                correlation(call, stepId, suffix)
+                stepCorrelation()
                 attr("expectedLeaseUntil", expectedLeaseUntil)
             }
         }
     }
 
-    fun leaseOverrun(
-        call: CallContext?,
-        stepId: StepId,
-        suffix: Any,
-        leaseMs: Long,
+    fun lockLeaseOverrun(
         leaseUntil: Long,
         deadlineNanos: Long,
         checkedAtNanos: Long,
@@ -182,8 +172,8 @@ internal object LockLog {
         unlockReleased: Boolean?
     ) {
         BalletLoggers.lock.warnEvent("lock.lease_overrun") {
-            correlation(call, stepId, suffix)
-            attr("leaseMs", leaseMs)
+            stepCorrelation()
+            attr("leaseMs", state.leaseMs)
             attr("leaseUntil", leaseUntil)
             attr("deadlineNanos", deadlineNanos)
             attr("checkedAtNanos", checkedAtNanos)
@@ -192,196 +182,167 @@ internal object LockLog {
         }
     }
 
-    private fun LogAttrs.lockAcquireAttrs(
-        call: CallContext?,
-        stepId: StepId,
-        suffix: Any,
-        leaseMs: Long,
-        leaseUntil: Long,
-        startNanos: Long?,
-        attempts: Int
-    ) {
-        correlation(call, stepId, suffix)
-        attr("leaseMs", leaseMs)
-        attr("leaseUntil", leaseUntil)
-        attr("waitMs", elapsedMillis(startNanos))
-        attr("attempts", attempts)
-    }
-}
+    // --- Step, replay & checkpoint events ---
 
-internal object StepLog {
-    fun startTimer(): Long? = BalletLoggers.step.startDebugTimer()
-
-    fun startChainTimer(): Long? = BalletLoggers.step.startInfoTimer()
-
-    fun currentCall(context: InternalContext): CallContext? =
-        (context as? LoggingContext)?.currentCall()
-
-    private fun InternalContext.currentSuffixOrDefault(): Any =
-        (this as? LoggingContext)?.currentSuffix() ?: operationSuffix
-
-    fun noCall(stepId: StepId) {
+    fun noCall() {
         BalletLoggers.step.warnEvent("step.no_call") {
-            attr(BalletMdc.STEP, stepId)
+            attr(BalletMdc.STEP, state.stepId)
             attr("status", NO_CALL)
         }
     }
 
-    fun stepStarted(call: CallContext?, stepId: StepId, suffix: Any, leaseMs: Long, isReplay: Boolean) {
+    fun stepStarted() {
         BalletLoggers.step.debugEvent("step.started") {
-            correlation(call, stepId, suffix)
-            attr("leaseMs", leaseMs)
-            attr(BalletMdc.REPLAY, isReplay)
+            stepCorrelation()
+            attr("leaseMs", state.leaseMs)
+            attr(BalletMdc.REPLAY, state.isReplay)
         }
     }
 
-    fun stepCompleted(call: CallContext?, stepId: StepId, suffix: Any, result: Try<*>, startNanos: Long?) {
+    fun stepCompleted(result: Try<*>, startNanos: Long?) {
         BalletLoggers.step.debugEvent("step.completed") {
-            correlation(call, stepId, suffix)
+            stepCorrelation()
             attr("outcome", result.outcomeLabel())
             attr("status", result.stateStatusOrNull())
             attr("durationMs", elapsedMillis(startNanos))
         }
     }
 
-    fun stepException(
-        context: InternalContext,
-        stepId: StepId,
-        phase: String,
-        error: Exception
-    ) = BalletLoggers.step.infoEvent("step.exception") {
-        stepExceptionAttrs(currentCall(context), stepId, context.currentSuffixOrDefault(), phase, error)
-    }
+    fun stepException(phase: String, error: Exception) =
+        BalletLoggers.step.infoEvent("step.exception") {
+            stepExceptionAttrs(phase, error)
+        }
 
-    fun unexpectedException(
-        call: CallContext?,
-        stepId: StepId,
-        suffix: Any,
-        phase: String,
-        error: Exception
-    ) = BalletLoggers.step.warnEvent("step.exception") {
-        stepExceptionAttrs(call, stepId, suffix, phase, error)
-    }
+    fun unexpectedException(phase: String, error: Exception) =
+        BalletLoggers.step.warnEvent("step.exception") {
+            stepExceptionAttrs(phase, error)
+        }
 
-    fun skippedGate(context: InternalContext, stepId: StepId) =
-        logSkipped(context, stepId, "step.skipped_gate")
+    fun skippedGate() = logSkipped("step.skipped_gate")
 
-    fun skippedIdempotent(context: InternalContext, stepId: StepId) =
-        logSkipped(context, stepId, "step.skipped_idempotent")
+    fun skippedIdempotent() = logSkipped("step.skipped_idempotent")
 
-    fun replayCacheHit(context: InternalContext, stepId: StepId, original: Try<*>) {
+    fun replayCacheHit(original: Try<*>) {
         BalletLoggers.replay.debugEvent("replay.cache_hit") {
-            correlation(context, stepId)
+            stepCorrelation()
             attr("outcome", original.outcomeLabel())
         }
     }
 
-    fun replayCacheMiss(context: InternalContext, stepId: StepId) {
+    fun replayCacheMiss() {
         BalletLoggers.replay.debugEvent("replay.cache_miss") {
-            correlation(context, stepId)
+            stepCorrelation()
         }
     }
 
-    fun replaySwitchedToLive(call: CallContext?, stepId: StepId, suffix: Any) {
+    fun replaySwitchedToLive() {
         BalletLoggers.replay.infoEvent("replay.switched_to_live") {
-            correlation(call, stepId, suffix)
+            stepCorrelation()
         }
     }
 
-    fun milestoneUpdated(context: InternalContext, stepId: StepId, oldSuffix: Any, newSuffix: Any) {
+    fun milestoneUpdated(newSuffix: Any) {
         BalletLoggers.step.debugEvent("step.milestone_updated") {
-            correlation(currentCall(context), stepId, oldSuffix)
+            stepCorrelation()
             attr("newSuffix", newSuffix)
         }
     }
 
-    fun currentSuffix(context: InternalContext): Any = context.currentSuffixOrDefault()
-
-    fun checkpointBypassed(context: InternalContext, stepId: StepId, output: Try<*>) {
+    fun checkpointBypassed(output: Try<*>) {
         BalletLoggers.step.traceEvent("step.checkpoint_bypassed") {
-            correlation(context, stepId)
+            stepCorrelation()
             attr("outcome", output.outcomeLabel())
             attr("status", output.stateStatusOrNull())
         }
     }
 
-    fun checkpointResult(context: InternalContext, stepId: StepId, output: Try<*>, saved: Boolean) {
-        val call = currentCall(context)
-        val suffix = context.currentSuffixOrDefault()
+    fun checkpointResult(output: Try<*>, saved: Boolean) {
         if (saved) {
-            BalletLoggers.step.debugEvent("step.checkpoint_saved") { checkpointAttrs(call, stepId, suffix, output) }
+            BalletLoggers.step.debugEvent("step.checkpoint_saved") { checkpointAttrs(output) }
         } else {
-            BalletLoggers.step.warnEvent("step.checkpoint_not_saved") { checkpointAttrs(call, stepId, suffix, output) }
+            BalletLoggers.step.warnEvent("step.checkpoint_not_saved") { checkpointAttrs(output) }
         }
     }
 
-    fun checkpointStale(
-        context: InternalContext,
-        stepId: StepId,
-        suppressedOutput: Try<*>,
-        leaseMs: Long,
-        leaseUntil: Long,
-        deadlineNanos: Long,
-        checkedAtNanos: Long
-    ) {
+    fun checkpointStale(suppressedOutput: Try<*>, checkedAtNanos: Long) {
         BalletLoggers.step.warnEvent("step.checkpoint_stale") {
-            correlation(context, stepId)
+            stepCorrelation()
             attr("status", STALE)
             attr("suppressedOutcome", suppressedOutput.outcomeLabel())
-            attr("leaseMs", leaseMs)
-            attr("leaseUntil", leaseUntil)
-            attr("deadlineNanos", deadlineNanos)
+            attr("leaseMs", state.leaseMs)
+            attr("leaseUntil", state.activeLeaseUntil)
+            attr("deadlineNanos", state.activeDeadlineNanos)
             attr("checkedAtNanos", checkedAtNanos)
         }
     }
 
-    inline fun chainStarted(
-        context: InternalContext,
-        totalSteps: Int,
-        stepsSummary: () -> String
-    ) {
+    // --- Chain events ---
+
+    inline fun chainStarted(totalSteps: Int, stepsSummary: () -> String) {
         if (totalSteps <= 0) return
         BalletLoggers.step.debugEvent("chain.started") {
-            correlation(currentCall(context))
+            correlation(state.call)
             attr("stepsCount", totalSteps)
             attr("steps", stepsSummary())
         }
     }
 
-    fun chainStopped(
-        context: InternalContext,
-        stepId: StepId,
-        executedSteps: Int,
-        totalSteps: Int,
-        result: Try<*>,
-        startNanos: Long?
-    ) {
-        val call = currentCall(context)
-        val suffix = context.currentSuffixOrDefault()
-        BalletMdc.applyContext(call, stepId, suffix)
+    fun chainStopped(executedSteps: Int, totalSteps: Int, result: Try<*>, startNanos: Long?) {
+        BalletMdc.applyContext(state.call, state.stepId, state.stepSuffix)
         val status = result.stateStatusOrNull()
         if (status == SKIP) {
             BalletLoggers.step.debugEvent("chain.stopped") {
-                chainStoppedAttrs(call, stepId, suffix, executedSteps, totalSteps, result, status, startNanos)
+                chainStoppedAttrs(executedSteps, totalSteps, result, status, startNanos)
             }
         } else {
             BalletLoggers.step.infoEvent("chain.stopped") {
-                chainStoppedAttrs(call, stepId, suffix, executedSteps, totalSteps, result, status, startNanos)
+                chainStoppedAttrs(executedSteps, totalSteps, result, status, startNanos)
             }
         }
     }
 
+    fun chainCompleted(totalSteps: Int, startNanos: Long?) {
+        if (totalSteps <= 0) return
+        BalletMdc.applyContext(state.call, null, state.operationSuffix)
+        BalletLoggers.step.debugEvent("chain.completed") {
+            correlation(state.call)
+            attr("stepsCount", totalSteps)
+            attr("durationMs", elapsedMillis(startNanos))
+        }
+    }
+
+    // --- Private attribute helpers ---
+
+    private fun LogAttrs.stepCorrelation() =
+        correlation(state.call, state.stepId, state.stepSuffix)
+
+    private fun LogAttrs.lockAcquireAttrs(leaseUntil: Long, startNanos: Long?, attempts: Int) {
+        stepCorrelation()
+        attr("leaseMs", state.leaseMs)
+        attr("leaseUntil", leaseUntil)
+        attr("waitMs", elapsedMillis(startNanos))
+        attr("attempts", attempts)
+    }
+
+    private fun LogAttrs.stepExceptionAttrs(phase: String, error: Exception) {
+        stepCorrelation()
+        attr("phase", phase)
+        attr("exception", safeExceptionName(error))
+    }
+
+    private fun LogAttrs.checkpointAttrs(output: Try<*>) {
+        stepCorrelation()
+        attr("outcome", output.outcomeLabel())
+    }
+
     private fun LogAttrs.chainStoppedAttrs(
-        call: CallContext?,
-        stepId: StepId,
-        suffix: Any,
         executedSteps: Int,
         totalSteps: Int,
         result: Try<*>,
         status: Any?,
         startNanos: Long?
     ) {
-        correlation(call, stepId, suffix)
+        stepCorrelation()
         attr("executedSteps", executedSteps)
         attr("totalSteps", totalSteps)
         attr("outcome", result.outcomeLabel())
@@ -389,46 +350,10 @@ internal object StepLog {
         attr("durationMs", elapsedMillis(startNanos))
     }
 
-    fun chainCompleted(context: InternalContext, totalSteps: Int, startNanos: Long?) {
-        if (totalSteps <= 0) return
-        val call = currentCall(context)
-        BalletMdc.applyContext(call, null, call?.operationSuffix ?: "")
-        BalletLoggers.step.debugEvent("chain.completed") {
-            correlation(call)
-            attr("stepsCount", totalSteps)
-            attr("durationMs", elapsedMillis(startNanos))
-        }
-    }
-
-    private fun logSkipped(context: InternalContext, stepId: StepId, event: String) {
+    private fun logSkipped(event: String) {
         BalletLoggers.step.debugEvent(event) {
-            correlation(context, stepId)
+            stepCorrelation()
             attr("status", SKIP)
         }
-    }
-
-    private fun LogAttrs.correlation(context: InternalContext, stepId: StepId) =
-        correlation(currentCall(context), stepId, context.currentSuffixOrDefault())
-
-    private fun LogAttrs.stepExceptionAttrs(
-        call: CallContext?,
-        stepId: StepId,
-        suffix: Any,
-        phase: String,
-        error: Exception
-    ) {
-        correlation(call, stepId, suffix)
-        attr("phase", phase)
-        attr("exception", safeExceptionName(error))
-    }
-
-    private fun LogAttrs.checkpointAttrs(
-        call: CallContext?,
-        stepId: StepId,
-        suffix: Any,
-        output: Try<*>
-    ) {
-        correlation(call, stepId, suffix)
-        attr("outcome", output.outcomeLabel())
     }
 }

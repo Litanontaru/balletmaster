@@ -5,15 +5,15 @@ import org.dmg.balletmaster.context.LeasePolicy
 import org.dmg.balletmaster.context.StoreAccessException
 import org.dmg.balletmaster.context.TechStatus.SKIP
 import org.dmg.balletmaster.context.TechStatus.STALE
-import org.dmg.balletmaster.logging.BalletMdc
-import org.dmg.balletmaster.logging.StepLog
+import org.dmg.balletmaster.logging.ExecutionLog
 import org.dmg.balletmaster.util.and
 
 class Step<T : Any> private constructor(
     private val context: InternalContext,
+    private val log: ExecutionLog,
     private val chain: Chain,
 ) {
-    internal constructor(context: InternalContext) : this(context, Chain())
+    internal constructor(context: InternalContext, log: ExecutionLog) : this(context, log, Chain())
 
     infix fun step(stepId: StepId): Step<T> = next {
         val hasPrev = steps.isNotEmpty()
@@ -44,7 +44,7 @@ class Step<T : Any> private constructor(
             if (gate(context, input)) {
                 Try.success(input)
             } else {
-                StepLog.skippedGate(context, stepId)
+                log.skippedGate()
                 Try.state(SKIP)
             }
         }
@@ -54,10 +54,9 @@ class Step<T : Any> private constructor(
         context.idempotencyGate() and { allowed ->
             when {
                 !allowed -> {
-                    StepLog.skippedIdempotent(context, stepId)
+                    log.skippedIdempotent()
                     Try.state(SKIP)
                 }
-
                 context.isReplay() -> replayOrExecute(stepId, input, next)
                 else -> executeMap(stepId, input, next)
             }
@@ -66,34 +65,33 @@ class Step<T : Any> private constructor(
 
     infix fun milestone(milestone: (Context, T) -> Any): Step<T> = nextSimple { stepId, input ->
         tryStep(stepId, "milestone") {
-            val oldSuffix = StepLog.currentSuffix(context)
             val newSuffix = milestone(context, input).also(context::setSuffix)
-            StepLog.milestoneUpdated(context, stepId, oldSuffix, newSuffix)
+            log.milestoneUpdated(newSuffix)
             Try.success(input)
         }
     }
 
-    fun checkPoint(): Step<T> = nextComplex { stepId, output ->
+    fun checkPoint(): Step<T> = nextComplex { _, output ->
         if (output.isState || output.isError) {
-            StepLog.checkpointBypassed(context, stepId, output)
+            log.checkpointBypassed(output)
             output
         } else {
             val deadlineNanos = context.leaseDeadlineNanos()
             val checkedAtNanos = context.nanoTime()
             if (checkedAtNanos - deadlineNanos >= 0L) {
-                StepLog.checkpointStale(context, stepId, output, context.leaseDuration(), context.leaseUntil(), deadlineNanos, checkedAtNanos)
+                log.checkpointStale(output, checkedAtNanos)
                 Try.state(STALE)
             } else {
                 context.setOutput(output)
-                    .onSuccess { saved -> StepLog.checkpointResult(context, stepId, output, saved) } and output
+                    .onSuccess { saved -> log.checkpointResult(output, saved) } and output
             }
         }
     }
 
-    fun execute(): Try<T> = BalletMdc.withChainContext(StepLog.currentCall(context)) {
-        val startNanos = StepLog.startChainTimer()
+    fun execute(): Try<T> = log.withChainMdc {
+        val startNanos = log.startChainTimer()
         val totalSteps = chain.steps.size
-        StepLog.chainStarted(context, totalSteps) { chain.steps.joinToString(",") { it.stepId.toString() } }
+        log.chainStarted(totalSteps) { chain.steps.joinToString(",") { it.stepId.toString() } }
 
         var result: Try<Any> = Try.success(Unit)
         for (index in chain.steps.indices) {
@@ -102,20 +100,20 @@ class Step<T : Any> private constructor(
             step.lease?.let(context::setLease)
             result = context.execute { step.actions.fold(result) { acc, action -> action(step.stepId, acc) } }
             if (!result.isSuccess) {
-                StepLog.chainStopped(context, step.stepId, index + 1, totalSteps, result, startNanos)
+                log.chainStopped(index + 1, totalSteps, result, startNanos)
                 break
             }
         }
 
         if (result.isSuccess) {
-            StepLog.chainCompleted(context, totalSteps, startNanos)
+            log.chainCompleted(totalSteps, startNanos)
         }
 
         @Suppress("UNCHECKED_CAST")
         result as Try<T>
     }
 
-    private fun <R : Any> next(block: Chain.() -> Unit): Step<R> = Step(context, chain.apply(block))
+    private fun <R : Any> next(block: Chain.() -> Unit): Step<R> = Step(context, log, chain.apply(block))
 
     private fun <R : Any> nextSimple(action: (StepId, T) -> Try<R>): Step<R> = next { simple(action) }
 
@@ -124,10 +122,10 @@ class Step<T : Any> private constructor(
     private fun <R : Any> replayOrExecute(stepId: StepId, input: T, next: (Context, T) -> R): Try<R> =
         context.originalOutput<R>() and { original ->
             if (original != null) {
-                StepLog.replayCacheHit(context, stepId, original)
+                log.replayCacheHit(original)
                 original
             } else {
-                StepLog.replayCacheMiss(context, stepId)
+                log.replayCacheMiss()
                 executeMap(stepId, input, next)
             }
         }
@@ -149,7 +147,7 @@ class Step<T : Any> private constructor(
             Try.error(cause)
         } else {
             val wrapped = this as? StepExecutionException ?: StepExecutionException(stepId, this)
-            StepLog.stepException(context, stepId, phase, this)
+            log.stepException(phase, this)
             Try.failure(wrapped)
         }
 

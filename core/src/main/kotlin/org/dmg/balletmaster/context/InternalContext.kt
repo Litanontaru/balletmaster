@@ -13,8 +13,6 @@ interface InternalContext : Context {
     fun setSuffix(suffix: Any)
     fun nanoTime(): Long
     fun leaseDeadlineNanos(): Long
-    fun leaseUntil(): Long
-    fun leaseDuration(): Long
 
     //REPLAY
 

@@ -28,15 +28,6 @@ internal object BalletLoggers {
 }
 
 /**
- * Internal bridge allowing components inside the SDK module to inspect correlation metadata
- * without altering the public [org.dmg.balletmaster.context.InternalContext] interface.
- */
-internal interface LoggingContext {
-    fun currentCall(): CallContext?
-    fun currentSuffix(): Any
-}
-
-/**
  * Manages SLF4J MDC correlation attributes strictly within a step execution scope,
  * preserving and restoring any pre-existing host application MDC values.
  */
