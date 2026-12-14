@@ -73,17 +73,17 @@ class MilestoneTest {
         assertEquals(listOf(1, 2, 3), processedPages)
 
         // 2. All 3 loop iterations have isolated keys in Store:
-        val page1 = store.get<Try<PageData>>("batchOp:101:0::FETCH_PAGE:output")
-        assertTrue(page1.isSuccess)
-        assertEquals(Try.success(PageData(1, isLast = false)), page1.getOrThrow())
+        val page1 = store.getFields("{batchOp:101:0}::FETCH_PAGE:output").getOrThrow()
+        assertEquals("SUCCESS", page1?.get("status"))
+        assertTrue(page1?.get("payload")?.contains("\"pageNumber\":1") == true)
 
-        val page2 = store.get<Try<PageData>>("batchOp:101:0:page_2:FETCH_PAGE:output")
-        assertTrue(page2.isSuccess)
-        assertEquals(Try.success(PageData(2, isLast = false)), page2.getOrThrow())
+        val page2 = store.getFields("{batchOp:101:0}:page_2:FETCH_PAGE:output").getOrThrow()
+        assertEquals("SUCCESS", page2?.get("status"))
+        assertTrue(page2?.get("payload")?.contains("\"pageNumber\":2") == true)
 
-        val page3 = store.get<Try<PageData>>("batchOp:101:0:page_3:FETCH_PAGE:output")
-        assertTrue(page3.isSuccess)
-        assertEquals(Try.success(PageData(3, isLast = true)), page3.getOrThrow())
+        val page3 = store.getFields("{batchOp:101:0}:page_3:FETCH_PAGE:output").getOrThrow()
+        assertEquals("SUCCESS", page3?.get("status"))
+        assertTrue(page3?.get("payload")?.contains("\"pageNumber\":3") == true)
 
         // 3. Idempotency check: re-delivery of page 2 with suffix "page_2"
         // Processing should intentionally NOT launch and return TechStatus.SKIP
@@ -136,14 +136,14 @@ class MilestoneTest {
 
         // Verify keys in Store:
         // 1. Iteration 0 keys (suffix "")
-        val iter0StepA = store.get<Try<String>>("spiralOp:101:0::STEP_A:output")
+        val iter0StepA = store.getFields("{spiralOp:101:0}::STEP_A:output")
         assertTrue(iter0StepA.isSuccess)
-        assertEquals(Try.success("start-A0"), iter0StepA.getOrThrow())
+        assertEquals(mapOf("status" to "SUCCESS", "payload" to "\"start-A0\""), iter0StepA.getOrThrow())
 
         // 2. Iteration 1 keys (suffix "iter-1")
-        val iter1StepA = store.get<Try<String>>("spiralOp:101:0:iter-1:STEP_A:output")
+        val iter1StepA = store.getFields("{spiralOp:101:0}:iter-1:STEP_A:output")
         assertTrue(iter1StepA.isSuccess)
-        assertEquals(Try.success("start-A0-A1"), iter1StepA.getOrThrow())
+        assertEquals(mapOf("status" to "SUCCESS", "payload" to "\"start-A0-A1\""), iter1StepA.getOrThrow())
     }
 
     @Test
@@ -238,13 +238,13 @@ class MilestoneTest {
         assertEquals(Try.success("payload-1-batch2-done"), consumer2Result)
 
         // Verify isolation in store
-        val stepA0 = store.get<Try<String>>("distributedOp:202:0::STEP_A:output")
-        val stepABatch2 = store.get<Try<String>>("distributedOp:202:0:batch-2:STEP_A:output")
-        val stepBBatch2 = store.get<Try<String>>("distributedOp:202:0:batch-2:STEP_B:output")
+        val stepA0 = store.getFields("{distributedOp:202:0}::STEP_A:output")
+        val stepABatch2 = store.getFields("{distributedOp:202:0}:batch-2:STEP_A:output")
+        val stepBBatch2 = store.getFields("{distributedOp:202:0}:batch-2:STEP_B:output")
 
-        assertEquals(Try.success("payload-0-processed"), stepA0.getOrThrow())
-        assertEquals(Try.success("payload-1-batch2"), stepABatch2.getOrThrow())
-        assertEquals(Try.success("payload-1-batch2-done"), stepBBatch2.getOrThrow())
+        assertEquals(mapOf("status" to "SUCCESS", "payload" to "\"payload-0-processed\""), stepA0.getOrThrow())
+        assertEquals(mapOf("status" to "SUCCESS", "payload" to "\"payload-1-batch2\""), stepABatch2.getOrThrow())
+        assertEquals(mapOf("status" to "SUCCESS", "payload" to "\"payload-1-batch2-done\""), stepBBatch2.getOrThrow())
     }
 
     @Test

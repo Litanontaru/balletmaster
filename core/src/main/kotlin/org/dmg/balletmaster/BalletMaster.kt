@@ -14,6 +14,8 @@ import org.dmg.balletmaster.state.StateConfigBuilder
 import org.dmg.balletmaster.state.StateConfigRepository
 import org.dmg.balletmaster.state.StoreStateConfigRepository
 import org.dmg.balletmaster.state.processStates
+import org.dmg.balletmaster.store.JacksonPayloadCodec
+import org.dmg.balletmaster.store.PayloadCodec
 import org.dmg.balletmaster.store.Store
 
 class BalletMaster(
@@ -21,12 +23,13 @@ class BalletMaster(
     private val callContextManager: CallContextManager,
     private val stateConfigRepository: StateConfigRepository = StoreStateConfigRepository(store),
     private val timeSource: TimeSource = SystemTimeSource,
-    private val lockWaitPolicy: LockWaitPolicy = LockWaitPolicy.DEFAULT
+    private val lockWaitPolicy: LockWaitPolicy = LockWaitPolicy.DEFAULT,
+    private val payloadCodec: PayloadCodec = JacksonPayloadCodec()
 ) {
     fun start(): Step<Unit> {
         val state = ExecutionState(callContextManager::get)
         val log = ExecutionLog(state)
-        val storage = StepStorage(store, state, log)
+        val storage = StepStorage(store, state, log, payloadCodec)
         val lock = StepLock(store, state, log, timeSource, lockWaitPolicy)
         val context = ContextImpl(state, log, storage, lock, callContextManager::off, callContextManager::setSuffix, timeSource)
         return Step(context, log)

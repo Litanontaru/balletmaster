@@ -5,6 +5,7 @@ import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.logging.StateLog
 import org.dmg.balletmaster.logging.logStoreError
 import org.dmg.balletmaster.store.Store
+import org.dmg.balletmaster.store.escapeKeySegment
 import org.dmg.balletmaster.util.plus
 
 private val VERSIONS_TYPE = object : TypeReference<List<String>>() {}
@@ -53,19 +54,30 @@ class StoreStateConfigRepository(
             if (saved) StateLog.configSaved(config.operationName, config.version, config.rules.size)
         }
 
-    private fun registerVersion(config: StateConfig<*, *>): Result<Boolean> =
-        getVersions(config.operationName) + { versions ->
+    private fun registerVersion(config: StateConfig<*, *>): Result<Boolean> {
+        val key = versionsKey(config.operationName)
+        repeat(MAX_VERSION_CAS_ATTEMPTS) {
+            val currentJson = store.get(key)
+                .logStoreError(config.operationName, "state_versions_get", key)
+                .getOrElse { return Result.failure(it) }
+            val versions = currentJson?.let { serializer.mapper.readValue(it, VERSIONS_TYPE) } ?: emptyList()
             if (config.version in versions) {
-                Result.success(true)
-            } else {
-                saveEntry(
-                    key = versionsKey(config.operationName),
-                    json = serializer.mapper.writeValueAsString(versions + config.version),
-                    operationName = config.operationName,
-                    storeOp = "state_versions_save"
-                )
+                return Result.success(true)
+            }
+            val updatedJson = serializer.mapper.writeValueAsString(versions + config.version)
+            val updated = store.compareAndSet(key, currentJson, updatedJson)
+                .logStoreError(config.operationName, "state_versions_save", key)
+                .getOrElse { return Result.failure(it) }
+            if (updated) {
+                return Result.success(true)
             }
         }
+        return Result.failure(
+            IllegalStateException(
+                "Failed to register version '${config.version}' for operation='${config.operationName}' after $MAX_VERSION_CAS_ATTEMPTS CAS attempts"
+            )
+        )
+    }
 
     private fun saveEntry(key: String, json: String, operationName: String, storeOp: String): Result<Boolean> =
         store.set(key, json).logStoreError(operationName, storeOp, key)
@@ -77,23 +89,27 @@ class StoreStateConfigRepository(
         stateClass: Class<STATE>
     ): Result<StateConfig<S, STATE>?> =
         configKey(operationName, version).let { key ->
-            store.get<String>(key)
+            store.get(key)
                 .logStoreError(operationName, "state_config_get", key)
                 .map { json -> json?.let { serializer.deserialize(it, stepClass, stateClass) } }
         }
 
     override fun getVersions(operationName: String): Result<List<String>> =
         versionsKey(operationName).let { key ->
-            store.get<String>(key)
+            store.get(key)
                 .logStoreError(operationName, "state_versions_get", key)
                 .map { json -> json?.let { serializer.mapper.readValue(it, VERSIONS_TYPE) } ?: emptyList() }
         }
 
     private fun configKey(operationName: String, version: String) =
-        "config:${operationName}:${version}"
+        "config:data:${escapeKeySegment(operationName)}:${escapeKeySegment(version)}"
 
     private fun versionsKey(operationName: String) =
-        "config:${operationName}:versions"
+        "config:versions:${escapeKeySegment(operationName)}"
+
+    private companion object {
+        const val MAX_VERSION_CAS_ATTEMPTS = 32
+    }
 }
 
 inline fun <reified S : StepId, reified STATE : Any> StateConfigRepository.get(

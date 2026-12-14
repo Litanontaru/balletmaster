@@ -67,8 +67,11 @@ class BalletMasterTest {
 
         assertTrue(result.isSuccess)
         assertEquals(Try.success("A->B->C"), result)
-        assertEquals("A->B", store.get<String>("operation:12:0::STEP_B:input").getOrThrow())
-        assertEquals(Try.success("A->B->C"), store.get<Try<String>>("operation:12:0::STEP_B:output").getOrThrow())
+        assertEquals("\"A->B\"", store.get("{operation:12:0}::STEP_B:input").getOrThrow())
+        assertEquals(
+            mapOf("status" to "SUCCESS", "payload" to "\"A->B->C\""),
+            store.getFields("{operation:12:0}::STEP_B:output").getOrThrow()
+        )
     }
 
     @Test
@@ -95,9 +98,9 @@ class BalletMasterTest {
 
         assertTrue(result.isState)
         assertEquals(Try.state<String>(TechStatus.SKIP), result)
-        assertNull(store.get<Try<*>>("operation:13:0::STEP_A:output").getOrThrow())
-        assertNull(store.get<Any>("operation:13:0::STEP_B:input").getOrThrow())
-        assertNull(store.get<Try<*>>("operation:13:0::STEP_B:output").getOrThrow())
+        assertNull(store.getFields("{operation:13:0}::STEP_A:output").getOrThrow())
+        assertNull(store.get("{operation:13:0}::STEP_B:input").getOrThrow())
+        assertNull(store.getFields("{operation:13:0}::STEP_B:output").getOrThrow())
     }
 
     enum class MyState {

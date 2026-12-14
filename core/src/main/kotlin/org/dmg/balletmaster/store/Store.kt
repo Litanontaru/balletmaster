@@ -1,47 +1,80 @@
 package org.dmg.balletmaster.store
 
 /**
- * Key-value storage abstraction providing atomic operations, conditional updates,
- * and state persistence for workflow steps and leases.
+ * Portable key-value storage abstraction for Balletmaster.
+ *
+ * Guarantees required by Core:
+ * - All write operations are strictly single-key atomic and linearizable (primary-only in replicated backends).
+ * - [getField] reads a single field across a collection of keys as an atomic snapshot;
+ *   for clustered backends (e.g., Redis Cluster), atomicity is required for keys sharing the same
+ *   `{<operation>:<operationId>:<attempt>}` hash tag.
+ * - Storage failures must be returned as [Result.failure] rather than thrown.
  */
 interface Store {
-    /**
-     * Atomically updates the value associated with [key] if the current value matches the condition.
-     *
-     * @param key the storage key to update.
-     * @param valueChange a pair of `(expectedCondition to newValue)`:
-     *   - `first`: the expectation predicate. If `null`, expects the key to be absent in the store.
-     *     If [Value], invokes [Value.evaluate]. Otherwise, performs equality check (`current == expected`).
-     *   - `second`: the new value to store if the predicate matches. If `null`, removes the key.
-     * @return [Result.success] with `true` if condition matched and value was updated;
-     *   `false` if condition did not match; or [Result.failure] on storage error.
-     */
-    fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean>
+    // --- Plain string KV (:input, config:*) ---
 
     /**
-     * Unconditionally sets [value] under [key]. If [value] is `null`, removes the key.
-     *
-     * @param key the storage key.
-     * @param value the value to store, or `null` to remove the key.
-     * @return [Result.success] with `true`, or [Result.failure] on storage error.
+     * Retrieves the string value associated with [key], or `null` if the key does not exist.
      */
-    fun set(key: String, value: Any?): Result<Boolean>
+    fun get(key: String): Result<String?>
 
     /**
-     * Atomically increments an integer counter associated with [key].
-     * If the key does not exist, it is initialized to 1.
-     *
-     * @param key the storage key to increment.
-     * @return [Result.success] with `true`, or [Result.failure] on storage error.
+     * Unconditionally sets a string [value] under [key]. If [value] is `null`, removes [key].
      */
-    fun inc(key: String): Result<Boolean>
+    fun set(key: String, value: String?): Result<Boolean>
 
     /**
-     * Retrieves the value associated with [key].
-     *
-     * @param key the storage key to lookup.
-     * @return [Result.success] with the value (or `null` if key does not exist),
-     *   or [Result.failure] on storage error.
+     * Checks whether [key] exists in the store regardless of its entry type (string, long, or fields).
      */
-    fun <T : Any> get(key: String): Result<T?>
+    fun exists(key: String): Result<Boolean>
+
+    /**
+     * Atomically updates [key] to [newValue] (or removes it if [newValue] is `null`)
+     * if and only if the current value matches [expected] (`null` expects the key to be absent).
+     */
+    fun compareAndSet(key: String, expected: String?, newValue: String?): Result<Boolean>
+
+    // --- Long lease values (:timeout) ---
+
+    /**
+     * Retrieves the [Long] value associated with [key], or `null` if the key does not exist.
+     */
+    fun getLong(key: String): Result<Long?>
+
+    /**
+     * Atomically sets [key] to [value] if and only if [key] does not currently exist.
+     */
+    fun setIfAbsent(key: String, value: Long): Result<Boolean>
+
+    /**
+     * Atomically updates [key] to [newValue] if and only if [key] currently exists
+     * with a [Long] value strictly less than [threshold].
+     */
+    fun setIfLessThan(key: String, threshold: Long, newValue: Long): Result<Boolean>
+
+    /**
+     * Atomically updates [key] to [newValue] (or removes it if [newValue] is `null`)
+     * if and only if [key] currently exists with a [Long] value equal to [expected].
+     */
+    fun compareAndSet(key: String, expected: Long, newValue: Long?): Result<Boolean>
+
+    // --- Structured field records (:output -> status + payload) ---
+
+    /**
+     * Atomically replaces all fields stored at [key] with [fields].
+     * If [fields] is empty, removes [key].
+     */
+    fun setFields(key: String, fields: Map<String, String>): Result<Boolean>
+
+    /**
+     * Retrieves all fields stored at [key], or `null` if [key] does not exist.
+     */
+    fun getFields(key: String): Result<Map<String, String>?>
+
+    /**
+     * Atomically reads a single [field] across all [keys] as a consistent snapshot.
+     * Each requested key is present in the returned map, mapped to `null` if the key
+     * or the requested field does not exist.
+     */
+    fun getField(keys: Collection<String>, field: String): Result<Map<String, String?>>
 }

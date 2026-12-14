@@ -1,14 +1,11 @@
 package org.dmg.balletmaster.state
 
 import org.dmg.balletmaster.StepId
-import org.dmg.balletmaster.Try
 import org.dmg.balletmaster.context.StepStorage
 import org.dmg.balletmaster.logging.StateLog
 import org.dmg.balletmaster.logging.logStoreError
 import org.dmg.balletmaster.store.Store
 import org.dmg.balletmaster.util.plus
-
-private class SupervisorStoreReadException(override val cause: Throwable) : RuntimeException(cause)
 
 /**
  * Supervisor component responsible for inspecting, observing, and resolving
@@ -20,7 +17,8 @@ class ProcessSupervisor(
     private val repository: StateConfigRepository = StoreStateConfigRepository(store)
 ) {
     /**
-     * Resolves the current state of a process instance.
+     * Resolves the current state of a process instance using a single atomic status snapshot
+     * across all steps referenced by the active [StateConfig].
      *
      * @param operationName logical operation name (e.g., "order-flow")
      * @param operationId unique process instance identifier (e.g., "ord-123")
@@ -55,26 +53,28 @@ class ProcessSupervisor(
         attempt: Int,
         suffix: Any,
         config: StateConfig<S, STATE>
-    ): Result<STATE> = try {
-        val state = config.evaluate { isStepCompleted(operationName, operationId, attempt, suffix, it) }
-        Result.success(state).also {
-            StateLog.resolved(operationName, operationId, attempt, suffix, config.version, versionPrefix, state)
+    ): Result<STATE> {
+        val steps = config.allReferencedSteps
+        if (steps.isEmpty()) {
+            return Result.success(config.defaultState).also {
+                StateLog.resolved(operationName, operationId, attempt, suffix, config.version, versionPrefix, config.defaultState)
+            }
         }
-    } catch (e: SupervisorStoreReadException) {
-        Result.failure(e.cause)
-    }
 
-    private fun isStepCompleted(
-        operationName: String,
-        operationId: String,
-        attempt: Int,
-        suffix: Any,
-        stepId: StepId
-    ): Boolean = StepStorage.outputKey(operationName, operationId, attempt, suffix, stepId).let { key ->
-        store.get<Try<*>>(key)
-            .logStoreError(operationName, operationId, attempt, suffix, stepId, "supervisor_step_check", key)
-            .getOrElse { throw SupervisorStoreReadException(it) }
-            ?.isSuccess == true
+        val stepToKey = steps.associateWith { stepId ->
+            StepStorage.outputKey(operationName, operationId, attempt, suffix, stepId)
+        }
+        val keysLabel = stepToKey.values.joinToString(",")
+        return store.getField(stepToKey.values, StepStorage.STATUS_FIELD)
+            .logStoreError(operationName, operationId, attempt, suffix, steps.singleOrNull(), "supervisor_step_check", keysLabel)
+            .map { statuses ->
+                config.evaluate { stepId ->
+                    statuses[stepToKey.getValue(stepId)] == StepStorage.STATUS_SUCCESS
+                }
+            }
+            .onSuccess { state ->
+                StateLog.resolved(operationName, operationId, attempt, suffix, config.version, versionPrefix, state)
+            }
     }
 }
 

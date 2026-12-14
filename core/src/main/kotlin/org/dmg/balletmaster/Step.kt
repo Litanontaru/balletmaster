@@ -7,6 +7,8 @@ import org.dmg.balletmaster.context.TechStatus.SKIP
 import org.dmg.balletmaster.context.TechStatus.STALE
 import org.dmg.balletmaster.logging.ExecutionLog
 import org.dmg.balletmaster.util.and
+import kotlin.reflect.KType
+import kotlin.reflect.typeOf
 
 class Step<T : Any> private constructor(
     private val context: InternalContext,
@@ -50,14 +52,17 @@ class Step<T : Any> private constructor(
         }
     }
 
-    infix fun <R : Any> map(next: (Context, T) -> R): Step<R> = nextSimple { stepId, input ->
+    inline infix fun <reified R : Any> map(noinline next: (Context, T) -> R): Step<R> =
+        map(typeOf<R>(), next)
+
+    fun <R : Any> map(resultType: KType, next: (Context, T) -> R): Step<R> = nextSimple { stepId, input ->
         context.idempotencyGate() and { allowed ->
             when {
                 !allowed -> {
                     log.skippedIdempotent()
                     Try.state(SKIP)
                 }
-                context.isReplay() -> replayOrExecute(stepId, input, next)
+                context.isReplay() -> replayOrExecute(stepId, input, resultType, next)
                 else -> executeMap(stepId, input, next)
             }
         }
@@ -118,8 +123,8 @@ class Step<T : Any> private constructor(
 
     private fun nextComplex(action: (StepId, Try<T>) -> Try<T>): Step<T> = next { complex(action) }
 
-    private fun <R : Any> replayOrExecute(stepId: StepId, input: T, next: (Context, T) -> R): Try<R> =
-        context.originalOutput<R>() and { original ->
+    private fun <R : Any> replayOrExecute(stepId: StepId, input: T, resultType: KType, next: (Context, T) -> R): Try<R> =
+        context.originalOutput<R>(resultType) and { original ->
             if (original != null) {
                 log.replayCacheHit(original)
                 original

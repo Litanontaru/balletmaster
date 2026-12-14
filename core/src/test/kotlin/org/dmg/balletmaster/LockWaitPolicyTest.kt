@@ -43,9 +43,14 @@ class LockWaitPolicyTest {
         val delegate = InMemoryStore()
         val lockSetCalls = AtomicInteger(0)
         val countingStore = object : Store by delegate {
-            override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> {
+            override fun setIfAbsent(key: String, value: Long): Result<Boolean> {
                 if (key.endsWith(":timeout")) lockSetCalls.incrementAndGet()
-                return delegate.set(key, valueChange)
+                return delegate.setIfAbsent(key, value)
+            }
+
+            override fun setIfLessThan(key: String, threshold: Long, newValue: Long): Result<Boolean> {
+                if (key.endsWith(":timeout")) lockSetCalls.incrementAndGet()
+                return delegate.setIfLessThan(key, threshold, newValue)
             }
         }
         val callContextManager = CallContextManager()
@@ -58,7 +63,7 @@ class LockWaitPolicyTest {
         )
 
         // Pre-occupy lock far into the future
-        delegate.set("ffOp:1:0::STEP_A:timeout", 100_000L)
+        delegate.setIfAbsent("{ffOp:1:0}::STEP_A:timeout", 100_000L)
 
         callContextManager.store("ffOp", "1", isReplay = false, attempt = 0)
         val startRealNanos = System.nanoTime()
@@ -96,13 +101,18 @@ class LockWaitPolicyTest {
     @Test
     fun boundedPolicyDecouplesLongStepLeaseFromContentionWaitTimeout() {
         val delegate = InMemoryStore()
-        delegate.set("boundOp:1:0::STEP_A:timeout", 100_000L)
+        delegate.setIfAbsent("{boundOp:1:0}::STEP_A:timeout", 100_000L)
 
         val lockSetCalls = AtomicInteger(0)
         val countingStore = object : Store by delegate {
-            override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> {
+            override fun setIfAbsent(key: String, value: Long): Result<Boolean> {
                 if (key.endsWith(":timeout")) lockSetCalls.incrementAndGet()
-                return delegate.set(key, valueChange)
+                return delegate.setIfAbsent(key, value)
+            }
+
+            override fun setIfLessThan(key: String, threshold: Long, newValue: Long): Result<Boolean> {
+                if (key.endsWith(":timeout")) lockSetCalls.incrementAndGet()
+                return delegate.setIfLessThan(key, threshold, newValue)
             }
         }
 
@@ -140,20 +150,20 @@ class LockWaitPolicyTest {
     @Test
     fun upToLeasePolicyWaitsBeyondDefaultBoundAndAcquiresWhenLockReleased() {
         val delegate = InMemoryStore()
-        delegate.set("upToLeaseOp:1:0::STEP_A:timeout", 100_000L)
+        delegate.setIfAbsent("{upToLeaseOp:1:0}::STEP_A:timeout", 100_000L)
 
         val monoNanos = AtomicLong(1_000_000_000L)
         val attemptsSeen = AtomicInteger(0)
         val releasingStore = object : Store by delegate {
-            override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> {
-                if (key.endsWith(":timeout") && valueChange.first == null) {
+            override fun setIfAbsent(key: String, value: Long): Result<Boolean> {
+                if (key.endsWith(":timeout")) {
                     val attempt = attemptsSeen.incrementAndGet()
                     // Release lock after simulated elapsed time passes DEFAULT_MAX_WAIT_MS (1000ms) but stays < 3000ms lease
                     if (attempt == 4) {
                         delegate.set(key, null)
                     }
                 }
-                return delegate.set(key, valueChange)
+                return delegate.setIfAbsent(key, value)
             }
         }
         // Each tryLock iteration makes 2 nanoTime() reads (tryAcquireOnce + remaining check) -> ~400ms per iteration.
@@ -189,15 +199,15 @@ class LockWaitPolicyTest {
     @Test
     fun tryLockUsesBoundedExponentialBackoffInsteadOfFixed10msPolling() {
         val delegate = InMemoryStore()
-        delegate.set("backoffOp:1:0::STEP_A:timeout", Long.MAX_VALUE - 1L)
+        delegate.setIfAbsent("{backoffOp:1:0}::STEP_A:timeout", Long.MAX_VALUE - 1L)
 
         val acquireAttempts = AtomicInteger(0)
         val countingStore = object : Store by delegate {
-            override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> {
-                if (key.endsWith(":timeout") && valueChange.first == null) {
+            override fun setIfAbsent(key: String, value: Long): Result<Boolean> {
+                if (key.endsWith(":timeout")) {
                     acquireAttempts.incrementAndGet()
                 }
-                return delegate.set(key, valueChange)
+                return delegate.setIfAbsent(key, value)
             }
         }
         val callContextManager = CallContextManager()

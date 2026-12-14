@@ -26,31 +26,26 @@ class LeaseTest {
     }
 
     private class CountingStore(private val delegate: Store = InMemoryStore()) : Store {
-        val getCalls = AtomicInteger(0)
-        val setCalls = AtomicInteger(0)
-        val incCalls = AtomicInteger(0)
+        val calls = AtomicInteger(0)
 
-        override fun <T : Any> get(key: String): Result<T?> {
-            getCalls.incrementAndGet()
-            return delegate.get(key)
-        }
+        override fun get(key: String): Result<String?> = calls.incrementAndGet().let { delegate.get(key) }
+        override fun set(key: String, value: String?): Result<Boolean> = calls.incrementAndGet().let { delegate.set(key, value) }
+        override fun exists(key: String): Result<Boolean> = calls.incrementAndGet().let { delegate.exists(key) }
+        override fun compareAndSet(key: String, expected: String?, newValue: String?): Result<Boolean> =
+            calls.incrementAndGet().let { delegate.compareAndSet(key, expected, newValue) }
+        override fun getLong(key: String): Result<Long?> = calls.incrementAndGet().let { delegate.getLong(key) }
+        override fun setIfAbsent(key: String, value: Long): Result<Boolean> = calls.incrementAndGet().let { delegate.setIfAbsent(key, value) }
+        override fun setIfLessThan(key: String, threshold: Long, newValue: Long): Result<Boolean> =
+            calls.incrementAndGet().let { delegate.setIfLessThan(key, threshold, newValue) }
+        override fun compareAndSet(key: String, expected: Long, newValue: Long?): Result<Boolean> =
+            calls.incrementAndGet().let { delegate.compareAndSet(key, expected, newValue) }
+        override fun setFields(key: String, fields: Map<String, String>): Result<Boolean> =
+            calls.incrementAndGet().let { delegate.setFields(key, fields) }
+        override fun getFields(key: String): Result<Map<String, String>?> = calls.incrementAndGet().let { delegate.getFields(key) }
+        override fun getField(keys: Collection<String>, field: String): Result<Map<String, String?>> =
+            calls.incrementAndGet().let { delegate.getField(keys, field) }
 
-        override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> {
-            setCalls.incrementAndGet()
-            return delegate.set(key, valueChange)
-        }
-
-        override fun set(key: String, value: Any?): Result<Boolean> {
-            setCalls.incrementAndGet()
-            return delegate.set(key, value)
-        }
-
-        override fun inc(key: String): Result<Boolean> {
-            incCalls.incrementAndGet()
-            return delegate.inc(key)
-        }
-
-        fun totalCalls(): Int = getCalls.get() + setCalls.get() + incCalls.get()
+        fun totalCalls(): Int = calls.get()
     }
 
     @Test
@@ -70,13 +65,13 @@ class LeaseTest {
             .step(Steps.STEP_A)
             .lease(5_000L)
             .map { _, _ ->
-                stepALeaseUntil = store.get<Long>("leaseOp:1:0::STEP_A:timeout").getOrThrow()!!
+                stepALeaseUntil = store.getLong("{leaseOp:1:0}::STEP_A:timeout").getOrThrow()!!
                 "A-done"
             }
             .checkPoint()
             .step(Steps.STEP_B)
             .map { _, input ->
-                stepBLeaseUntil = store.get<Long>("leaseOp:1:0::STEP_B:timeout").getOrThrow()!!
+                stepBLeaseUntil = store.getLong("{leaseOp:1:0}::STEP_B:timeout").getOrThrow()!!
                 "$input->B-done"
             }
             .checkPoint()
@@ -155,7 +150,7 @@ class LeaseTest {
         worker1.join(5000)
 
         assertEquals(Try.state<String>(TechStatus.STALE), worker1Result.get())
-        assertNull(store.get<Try<*>>("leaseOp:2:0::STEP_B:output").getOrThrow())
+        assertNull(store.getFields("{leaseOp:2:0}::STEP_B:output").getOrThrow())
     }
 
     @Test
@@ -291,7 +286,7 @@ class LeaseTest {
         releaseWorker1.countDown()
         worker1.join(5000)
         assertEquals(Try.state<String>(TechStatus.STALE), worker1Result.get())
-        assertNull(store.get<Try<*>>("leaseOp:3:0::STEP_A:output").getOrThrow())
+        assertNull(store.getFields("{leaseOp:3:0}::STEP_A:output").getOrThrow())
     }
 
     @Test
@@ -311,14 +306,14 @@ class LeaseTest {
                 .step(Steps.STEP_A)
                 .lease(LeasePolicy.MIN_LEASE)
                 .map { _, _ ->
-                    observedMinLeaseUntil = store.get<Long>("leaseOp:valid-boundaries:0::STEP_A:timeout").getOrThrow()!!
+                    observedMinLeaseUntil = store.getLong("{leaseOp:valid-boundaries:0}::STEP_A:timeout").getOrThrow()!!
                     "min-ok"
                 }
                 .checkPoint()
                 .step(Steps.STEP_B)
                 .lease(LeasePolicy.DEFAULT_LEASE)
                 .map { _, input ->
-                    observedDefaultLeaseUntil = store.get<Long>("leaseOp:valid-boundaries:0::STEP_B:timeout").getOrThrow()!!
+                    observedDefaultLeaseUntil = store.getLong("{leaseOp:valid-boundaries:0}::STEP_B:timeout").getOrThrow()!!
                     "$input->default-ok"
                 }
                 .execute()

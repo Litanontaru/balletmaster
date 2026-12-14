@@ -134,8 +134,8 @@ class StateConfigTest {
         }
         assertNotNull(config)
 
-        // 2. Verify stored in store
-        val storedJson = store.get<String>("config:order-flow:v1.0").fold({ it }, { null })
+        // 2. Verify stored in store under separated config:data prefix
+        val storedJson = store.get("config:data:order-flow:v1.0").fold({ it }, { null })
         assertNotNull(storedJson)
 
         // 3. Supervisor reads directly from StateConfigRepository
@@ -248,7 +248,7 @@ class StateConfigTest {
 
         fun contextWithDone(vararg done: StepId): Context = object : Context {
             private val doneSet = done.toSet()
-            override fun isDone(stepId: StepId): Boolean = stepId in doneSet
+            override fun isDone(stepIds: Collection<StepId>): Boolean = stepIds.all { it in doneSet }
             override val operationSuffix: Any = ""
         }
 
@@ -274,5 +274,46 @@ class StateConfigTest {
 
         assertEquals(OrderDomainState.AWAITING_SHIPMENT, orderConfig.evaluate(mockContextAfterCapture))
         assertEquals(PaymentDomainState.SETTLED, paymentConfig.evaluate(mockContextAfterCapture))
+    }
+
+    @Test
+    fun `version named versions does not collide and concurrent registration loses no versions`() {
+        val store = InMemoryStore()
+        val repo = StoreStateConfigRepository(store)
+
+        val versionCalledVersions = processStates<TestSteps, TestStatus>("op:with:colons", "versions") {
+            state(TestStatus.PROCESSED) { step(TestSteps.STEP_A) }
+            defaultState(TestStatus.TODO)
+        }
+        assertEquals(Result.success(true), repo.save(versionCalledVersions))
+        assertEquals(listOf("versions"), repo.getVersions("op:with:colons").getOrThrow())
+        assertEquals(
+            "versions",
+            repo.get<TestSteps, TestStatus>("op:with:colons", "versions").getOrThrow()?.version
+        )
+
+        // Concurrent registration of 10 distinct versions must not suffer Lost Update
+        val threadCount = 10
+        val start = java.util.concurrent.CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(threadCount)
+        try {
+            val futures = (1..threadCount).map { idx ->
+                pool.submit {
+                    start.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    val cfg = processStates<TestSteps, TestStatus>("concurrent-op", "1.$idx") {
+                        state(TestStatus.PROCESSED) { step(TestSteps.STEP_A) }
+                        defaultState(TestStatus.TODO)
+                    }
+                    assertTrue(repo.save(cfg).getOrThrow())
+                }
+            }
+            start.countDown()
+            futures.forEach { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        val registered = repo.getVersions("concurrent-op").getOrThrow().toSet()
+        assertEquals((1..threadCount).map { "1.$it" }.toSet(), registered)
     }
 }

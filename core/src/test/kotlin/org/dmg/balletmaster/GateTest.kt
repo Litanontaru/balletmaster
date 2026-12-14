@@ -3,6 +3,7 @@ package org.dmg.balletmaster
 import org.dmg.balletmaster.context.CallContextManager
 import org.dmg.balletmaster.context.TechStatus
 import org.dmg.balletmaster.store.InMemoryStore
+import org.dmg.balletmaster.store.Store
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -152,9 +153,12 @@ class GateTest {
         assertEquals(1, joinExecutionCount.get(), "Join step must execute exactly once")
 
         // 4. Output in store is properly saved
-        val storedJoinOutput = store.get<Try<String>>("forkJoinOp:100:0::JOIN_STEP:output")
+        val storedJoinOutput = store.getFields("{forkJoinOp:100:0}::JOIN_STEP:output")
         assertTrue(storedJoinOutput.isSuccess)
-        assertEquals(Try.success("joined-payload"), storedJoinOutput.getOrThrow())
+        assertEquals(
+            mapOf("status" to "SUCCESS", "payload" to "\"joined-payload\""),
+            storedJoinOutput.getOrThrow()
+        )
     }
 
     /**
@@ -230,9 +234,12 @@ class GateTest {
         assertEquals(threadCount - 1, stateCount, "All other threads must receive technical status")
 
         // 4. Checkpoint is properly persisted in Store
-        val storedOutput = store.get<Try<String>>("raceOp:200:0::TARGET_STEP:output")
+        val storedOutput = store.getFields("{raceOp:200:0}::TARGET_STEP:output")
         assertTrue(storedOutput.isSuccess)
-        assertEquals(Try.success("race-input-winner"), storedOutput.getOrThrow())
+        assertEquals(
+            mapOf("status" to "SUCCESS", "payload" to "\"race-input-winner\""),
+            storedOutput.getOrThrow()
+        )
     }
 
     /**
@@ -296,5 +303,77 @@ class GateTest {
         assertEquals(1, stepBExecutions.get())
 
         callContextManager.clear()
+    }
+
+    @Test
+    fun multiStepIsDoneChecksAllPrerequisitesInSingleAtomicStatusReadWithoutLoadingPayloads() {
+        val delegate = InMemoryStore()
+        val getFieldCalls = AtomicInteger(0)
+        val getFieldsCalls = AtomicInteger(0)
+        val lastQueriedKeys = AtomicReference<Collection<String>>()
+        val spyingStore = object : Store by delegate {
+            override fun getField(keys: Collection<String>, field: String): Result<Map<String, String?>> {
+                getFieldCalls.incrementAndGet()
+                lastQueriedKeys.set(keys.toList())
+                return delegate.getField(keys, field)
+            }
+
+            override fun getFields(key: String): Result<Map<String, String>?> {
+                getFieldsCalls.incrementAndGet()
+                return delegate.getFields(key)
+            }
+        }
+        val callContextManager = CallContextManager()
+        val balletMaster = BalletMaster(spyingStore, callContextManager)
+
+        callContextManager.store("atomicGateOp", "400", isReplay = false, attempt = 0)
+        try {
+            // Complete STEP_A only
+            assertTrue(
+                balletMaster.start()
+                    .step(ForkJoinSteps.STEP_A)
+                    .map { _, _ -> "large-payload-A" }
+                    .checkPoint()
+                    .execute().isSuccess
+            )
+
+            // Multi-step isDone(STEP_A, STEP_B) -> 1 atomic getField call, returns SKIP because STEP_B is missing
+            val skipped = balletMaster.start()
+                .step(ForkJoinSteps.JOIN_STEP)
+                .gate { ctx, _ -> ctx.isDone(ForkJoinSteps.STEP_A, ForkJoinSteps.STEP_B) }
+                .map { _, _ -> "joined" }
+                .checkPoint()
+                .execute()
+
+            assertEquals(Try.state<String>(TechStatus.SKIP), skipped)
+            assertEquals(1, getFieldCalls.get())
+            assertEquals(0, getFieldsCalls.get(), "isDone must read only status field, never full payloads")
+            assertEquals(
+                listOf("{atomicGateOp:400:0}::STEP_A:output", "{atomicGateOp:400:0}::STEP_B:output"),
+                lastQueriedKeys.get()
+            )
+
+            // Complete STEP_B -> now multi-step isDone(STEP_A, STEP_B) succeeds in 1 atomic call
+            assertTrue(
+                balletMaster.start()
+                    .step(ForkJoinSteps.STEP_B)
+                    .map { _, _ -> "large-payload-B" }
+                    .checkPoint()
+                    .execute().isSuccess
+            )
+
+            val joined = balletMaster.start()
+                .step(ForkJoinSteps.JOIN_STEP)
+                .gate { ctx, _ -> ctx.isDone(ForkJoinSteps.STEP_A, ForkJoinSteps.STEP_B) }
+                .map { _, _ -> "joined-ok" }
+                .checkPoint()
+                .execute()
+
+            assertEquals(Try.success("joined-ok"), joined)
+            assertEquals(2, getFieldCalls.get())
+            assertEquals(0, getFieldsCalls.get())
+        } finally {
+            callContextManager.clear()
+        }
     }
 }

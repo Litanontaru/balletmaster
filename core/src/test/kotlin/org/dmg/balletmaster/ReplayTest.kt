@@ -111,4 +111,79 @@ class ReplayTest {
         // Replay off listener confirmed transition
         assertTrue(replayOffTriggered.get(), "Replay off listener must have been triggered")
     }
+
+    data class OrderItem(val sku: String, val qty: Int)
+
+    @Test
+    fun replayRestoresGenericPayloadAndStructuredFailureSafely() {
+        val store = InMemoryStore()
+        val callContextManager = CallContextManager()
+        val balletMaster = BalletMaster(store, callContextManager)
+
+        val stepAExecutions = AtomicInteger(0)
+        val stepBExecutions = AtomicInteger(0)
+
+        // Attempt 0: STEP_A returns List<OrderItem>, STEP_B fails with IllegalStateException
+        callContextManager.store("typedReplayOp", "500", isReplay = false, attempt = 0)
+        val attempt0 = try {
+            balletMaster.start()
+                .step(StepIds.STEP_A)
+                .map { _, _ ->
+                    stepAExecutions.incrementAndGet()
+                    listOf(OrderItem("sku-1", 2), OrderItem("sku-2", 5))
+                }
+                .checkPoint()
+                .step(StepIds.STEP_B)
+                .map { _, items ->
+                    stepBExecutions.incrementAndGet()
+                    assertEquals(2, items.size)
+                    throw IllegalStateException("payment declined for ${items[0].sku}")
+                }
+                .checkPoint()
+                .execute()
+        } finally {
+            callContextManager.clear()
+        }
+        assertTrue(attempt0.isFailure)
+        assertEquals(1, stepAExecutions.get())
+        assertEquals(1, stepBExecutions.get())
+
+        // Attempt 1 (Replay): STEP_A restores typed List<OrderItem>, STEP_B restores structured ReplayedStepException
+        callContextManager.store("typedReplayOp", "500", isReplay = true, attempt = 0)
+        val attempt1 = try {
+            balletMaster.start()
+                .step(StepIds.STEP_A)
+                .map { _, _ ->
+                    stepAExecutions.incrementAndGet()
+                    emptyList<OrderItem>()
+                }
+                .checkPoint()
+                .step(StepIds.STEP_B)
+                .map { _, _: List<OrderItem> ->
+                    stepBExecutions.incrementAndGet()
+                    "should-not-run"
+                }
+                .checkPoint()
+                .execute()
+        } finally {
+            callContextManager.clear()
+        }
+
+        assertTrue(attempt1.isFailure)
+        assertEquals(1, stepAExecutions.get(), "STEP_A must replay from Store")
+        assertEquals(1, stepBExecutions.get(), "STEP_B failure must replay from Store")
+
+        attempt1.fold(
+            onFailure = { ex ->
+                val stepEx = ex as StepExecutionException
+                assertEquals(StepIds.STEP_B, stepEx.stepId)
+                val replayedCause = stepEx.cause as ReplayedStepException
+                assertEquals(IllegalStateException::class.java.name, replayedCause.exceptionClass)
+                assertEquals("payment declined for sku-1", replayedCause.message)
+            },
+            onError = { fail("Expected Failure, got Error: $it") },
+            onState = { fail("Expected Failure, got State: $it") },
+            onSuccess = { fail("Expected Failure, got Success: $it") }
+        )
+    }
 }

@@ -378,13 +378,10 @@ class LoggingTest {
     @Test
     fun storeErrorLogsErrorOnStoreCategory() {
         val storeErr = RuntimeException("redis timeout")
-        val failingStore = object : Store {
-            private val delegate = InMemoryStore()
-            override fun set(key: String, valueChange: Pair<Any?, Any?>) = delegate.set(key, valueChange)
-            override fun set(key: String, value: Any?): Result<Boolean> =
+        val delegate = InMemoryStore()
+        val failingStore = object : Store by delegate {
+            override fun set(key: String, value: String?): Result<Boolean> =
                 if (key.endsWith(":input")) Result.failure(storeErr) else delegate.set(key, value)
-            override fun inc(key: String) = delegate.inc(key)
-            override fun <T : Any> get(key: String) = delegate.get<T>(key)
         }
         val callContextManager = CallContextManager()
         val balletMaster = BalletMaster(failingStore, callContextManager)
@@ -440,7 +437,7 @@ class LoggingTest {
         staleThread.start()
         assertTrue(staleEntered.await(5, TimeUnit.SECONDS))
 
-        val staleLease = store.get<Long>("lockLogOp:1:0::STEP_A:timeout").getOrThrow()!!
+        val staleLease = store.getLong("{lockLogOp:1:0}::STEP_A:timeout").getOrThrow()!!
         timeSource.advanceMillis(LeasePolicy.MIN_LEASE + 1L)
 
         val newThread = Thread {
@@ -637,8 +634,8 @@ class LoggingTest {
     fun checkpointDoesNotLogSavedWhenStoreSetReturnsFalse() {
         val delegate = InMemoryStore()
         val store = object : Store by delegate {
-            override fun set(key: String, value: Any?): Result<Boolean> =
-                if (key.endsWith(":output")) Result.success(false) else delegate.set(key, value)
+            override fun setFields(key: String, fields: Map<String, String>): Result<Boolean> =
+                if (key.endsWith(":output")) Result.success(false) else delegate.setFields(key, fields)
         }
         val callContextManager = CallContextManager()
         val balletMaster = BalletMaster(store, callContextManager)
@@ -856,8 +853,8 @@ class LoggingTest {
         val delegate = InMemoryStore()
         val storeErr = RuntimeException("store read unavailable")
         val failingStore = object : Store by delegate {
-            override fun <T : Any> get(key: String): Result<T?> =
-                if (key.endsWith(":STEP_A:output")) Result.failure(storeErr) else delegate.get(key)
+            override fun getField(keys: Collection<String>, field: String): Result<Map<String, String?>> =
+                if (keys.any { it.endsWith(":STEP_A:output") }) Result.failure(storeErr) else delegate.getField(keys, field)
         }
         val balletMaster = BalletMaster(failingStore, CallContextManager())
         val supervisor = ProcessSupervisor(failingStore)
@@ -879,7 +876,7 @@ class LoggingTest {
         assertEquals("supFailOp", attrs[BalletMdc.OPERATION])
         assertEquals("op-err-1", attrs[BalletMdc.OPERATION_ID])
         assertEquals("STEP_A", attrs[BalletMdc.STEP])
-        assertEquals("supFailOp:op-err-1:0::STEP_A:output", attrs["key"])
+        assertEquals("{supFailOp:op-err-1:0}::STEP_A:output", attrs["key"])
     }
 
     @Test
@@ -888,8 +885,8 @@ class LoggingTest {
         var failVersionsGet = false
         val readErr = RuntimeException("versions read failed")
         val store = object : Store by delegate {
-            override fun <T : Any> get(key: String): Result<T?> =
-                if (failVersionsGet && key == "config:cfgGetFail:versions") Result.failure(readErr)
+            override fun get(key: String): Result<String?> =
+                if (failVersionsGet && key == "config:versions:cfgGetFail") Result.failure(readErr)
                 else delegate.get(key)
         }
         val repo = StoreStateConfigRepository(store)
@@ -926,9 +923,9 @@ class LoggingTest {
         val delegate = InMemoryStore()
         val writeErr = RuntimeException("versions write failed")
         val store = object : Store by delegate {
-            override fun set(key: String, value: Any?): Result<Boolean> =
-                if (key == "config:cfgSaveFail:versions") Result.failure(writeErr)
-                else delegate.set(key, value)
+            override fun compareAndSet(key: String, expected: String?, newValue: String?): Result<Boolean> =
+                if (key == "config:versions:cfgSaveFail") Result.failure(writeErr)
+                else delegate.compareAndSet(key, expected, newValue)
         }
         val repo = StoreStateConfigRepository(store)
 
@@ -1354,11 +1351,11 @@ class LoggingTest {
         val startNanos = 6_000_000_000L
         val timeSource = TestTimeSource(initialMillis = 10_000L, initialNanos = startNanos)
         val failingUnlockStore = object : Store by delegate {
-            override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> =
-                if (key.endsWith(":timeout") && valueChange.second == null) {
+            override fun compareAndSet(key: String, expected: Long, newValue: Long?): Result<Boolean> =
+                if (key.endsWith(":timeout") && newValue == null) {
                     Result.failure(RuntimeException("unlock io failed"))
                 } else {
-                    delegate.set(key, valueChange)
+                    delegate.compareAndSet(key, expected, newValue)
                 }
         }
         val callContextManager = CallContextManager()
@@ -1408,11 +1405,11 @@ class LoggingTest {
         val firstStartNanos = 7_000_000_000L
         val timeSource = TestTimeSource(initialMillis = 10_000L, initialNanos = firstStartNanos)
         val slowOutputStore = object : Store by delegate {
-            override fun set(key: String, value: Any?): Result<Boolean> {
+            override fun setFields(key: String, fields: Map<String, String>): Result<Boolean> {
                 if (key.endsWith(":output")) {
                     timeSource.advanceMillis(40L)
                 }
-                return delegate.set(key, value)
+                return delegate.setFields(key, fields)
             }
         }
         val callContextManager = CallContextManager()

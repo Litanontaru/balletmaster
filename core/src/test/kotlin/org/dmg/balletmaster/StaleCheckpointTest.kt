@@ -45,8 +45,8 @@ class StaleCheckpointTest {
 
         assertEquals(Try.success("saved-in-time"), beforeResult)
         assertEquals(
-            Try.success("saved-in-time"),
-            store.get<Try<String>>("staleBoundaryOp:before:0::STEP_A:output").getOrThrow()
+            mapOf("status" to "SUCCESS", "payload" to "\"saved-in-time\""),
+            store.getFields("{staleBoundaryOp:before:0}::STEP_A:output").getOrThrow()
         )
 
         // Case 2: exact deadlineNanos -> refused as STALE without writing output
@@ -54,9 +54,9 @@ class StaleCheckpointTest {
         timeSource.setMonoNanos(10_000_000_000L)
         val outputWriteCalls = AtomicInteger(0)
         val trackingStore = object : Store by store {
-            override fun set(key: String, value: Any?): Result<Boolean> {
+            override fun setFields(key: String, fields: Map<String, String>): Result<Boolean> {
                 if (key.endsWith(":output")) outputWriteCalls.incrementAndGet()
-                return store.set(key, value)
+                return store.setFields(key, fields)
             }
         }
         val trackingBalletMaster = BalletMaster(trackingStore, callContextManager, timeSource = timeSource)
@@ -78,8 +78,8 @@ class StaleCheckpointTest {
 
         assertEquals(Try.state<String>(TechStatus.STALE), exactResult)
         assertEquals(0, outputWriteCalls.get(), "Expired checkpoint must not attempt Store output write")
-        assertNull(store.get<Try<String>>("staleBoundaryOp:exact:0::STEP_A:output").getOrThrow())
-        assertNull(store.get<Long>("staleBoundaryOp:exact:0::STEP_A:timeout").getOrThrow())
+        assertNull(store.getFields("{staleBoundaryOp:exact:0}::STEP_A:output").getOrThrow())
+        assertNull(store.getLong("{staleBoundaryOp:exact:0}::STEP_A:timeout").getOrThrow())
     }
 
     @Test
@@ -128,11 +128,11 @@ class StaleCheckpointTest {
         assertEquals(1, stepBCount.get())
         assertEquals(0, stepCCount.get(), "Subsequent steps must not run after STALE")
         assertEquals(
-            Try.success("A-ok"),
-            store.get<Try<String>>("staleChainOp:op-1:0::STEP_A:output").getOrThrow()
+            mapOf("status" to "SUCCESS", "payload" to "\"A-ok\""),
+            store.getFields("{staleChainOp:op-1:0}::STEP_A:output").getOrThrow()
         )
-        assertNull(store.get<Try<String>>("staleChainOp:op-1:0::STEP_B:output").getOrThrow())
-        assertNull(store.get<Try<String>>("staleChainOp:op-1:0::STEP_C:output").getOrThrow())
+        assertNull(store.getFields("{staleChainOp:op-1:0}::STEP_B:output").getOrThrow())
+        assertNull(store.getFields("{staleChainOp:op-1:0}::STEP_C:output").getOrThrow())
 
         // Replay (attempt = 1) restores STEP_A from checkpoint and executes STEP_B and STEP_C fresh
         callContextManager.store("staleChainOp", "op-1", isReplay = true, attempt = 0)
@@ -196,7 +196,7 @@ class StaleCheckpointTest {
 
         assertEquals(Try.state<String>(TechStatus.STALE), firstRun)
         assertNull(
-            store.get<Try<*>>("staleFailOp:f-1:0::STEP_A:output").getOrThrow(),
+            store.getFields("{staleFailOp:f-1:0}::STEP_A:output").getOrThrow(),
             "Failure suppressed by STALE must not be persisted into output"
         )
 
@@ -246,13 +246,16 @@ class StaleCheckpointTest {
         assertEquals(Try.state<String>(TechStatus.SKIP), gateSkip)
 
         // 2. Idempotent SKIP remains SKIP even if idempotencyGate Store call exceeded deadline
-        delegate.set("staleBypassOp:idem-skip:0::STEP_A:output", Try.success("already-done"))
+        delegate.setFields(
+            "{staleBypassOp:idem-skip:0}::STEP_A:output",
+            mapOf("status" to "SUCCESS", "payload" to "\"already-done\"")
+        )
         val slowGateStore = object : Store by delegate {
-            override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> {
-                if (key.endsWith(":output") && valueChange == (null to null)) {
+            override fun exists(key: String): Result<Boolean> {
+                if (key.endsWith(":output")) {
                     timeSource.advanceMillis(LeasePolicy.MIN_LEASE + 100L)
                 }
-                return delegate.set(key, valueChange)
+                return delegate.exists(key)
             }
         }
         callContextManager.store("staleBypassOp", "idem-skip", isReplay = false, attempt = 0)
@@ -271,7 +274,7 @@ class StaleCheckpointTest {
 
         // 3. Try.Error remains Error even if monotonic time jumped past deadline before checkpoint
         val failingInputStore = object : Store by delegate {
-            override fun set(key: String, value: Any?): Result<Boolean> {
+            override fun set(key: String, value: String?): Result<Boolean> {
                 if (key.endsWith(":input")) {
                     timeSource.advanceMillis(LeasePolicy.MIN_LEASE + 100L)
                     return Result.failure(RuntimeException("store input failure"))
@@ -301,11 +304,11 @@ class StaleCheckpointTest {
         val timeSource = TestTimeSource(initialMillis = 10_000L)
         val unlockFailure = RuntimeException("redis unlock timeout")
         val failingUnlockStore = object : Store by delegate {
-            override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> {
-                if (key.endsWith(":timeout") && valueChange.second == null) {
+            override fun compareAndSet(key: String, expected: Long, newValue: Long?): Result<Boolean> {
+                if (key.endsWith(":timeout") && newValue == null) {
                     return Result.failure(unlockFailure)
                 }
-                return delegate.set(key, valueChange)
+                return delegate.compareAndSet(key, expected, newValue)
             }
         }
 
@@ -328,7 +331,7 @@ class StaleCheckpointTest {
         }
 
         assertTrue(result.isError)
-        assertNull(delegate.get<Try<*>>("staleUnlockErrOp:u-1:0::STEP_A:output").getOrThrow())
+        assertNull(delegate.getFields("{staleUnlockErrOp:u-1:0}::STEP_A:output").getOrThrow())
     }
 
     @Test
@@ -364,12 +367,12 @@ class StaleCheckpointTest {
         val delegate = InMemoryStore()
         val timeSource = TestTimeSource(initialMillis = 10_000L)
         val slowOutputStore = object : Store by delegate {
-            override fun set(key: String, value: Any?): Result<Boolean> {
+            override fun setFields(key: String, fields: Map<String, String>): Result<Boolean> {
                 if (key.endsWith(":output")) {
                     // Gate already passed before deadline; deadline expires during the Store write
                     timeSource.advanceMillis(50L)
                 }
-                return delegate.set(key, value)
+                return delegate.setFields(key, fields)
             }
         }
         val callContextManager = CallContextManager()
@@ -395,8 +398,8 @@ class StaleCheckpointTest {
 
         assertEquals(Try.success("committed-result->B-ok"), result)
         assertEquals(
-            Try.success("committed-result"),
-            delegate.get<Try<String>>("postGateOp:pg-1:0::STEP_A:output").getOrThrow()
+            mapOf("status" to "SUCCESS", "payload" to "\"committed-result\""),
+            delegate.getFields("{postGateOp:pg-1:0}::STEP_A:output").getOrThrow()
         )
     }
 
@@ -424,7 +427,7 @@ class StaleCheckpointTest {
             callContextManager.clear()
         }
         assertEquals(Try.state<String>(TechStatus.STALE), backwardResult)
-        assertNull(store.get<Try<*>>("ntpOp:back-1:0::STEP_A:output").getOrThrow())
+        assertNull(store.getFields("{ntpOp:back-1:0}::STEP_A:output").getOrThrow())
 
         // 2. Wall clock jumps FORWARD by 5s (NTP step forward), while monotonic time is well within lease -> MUST succeed
         callContextManager.store("ntpOp", "fwd-1", isReplay = false, attempt = 0)
@@ -444,8 +447,8 @@ class StaleCheckpointTest {
         }
         assertEquals(Try.success("valid-despite-wall-jump"), forwardResult)
         assertEquals(
-            Try.success("valid-despite-wall-jump"),
-            store.get<Try<String>>("ntpOp:fwd-1:0::STEP_A:output").getOrThrow()
+            mapOf("status" to "SUCCESS", "payload" to "\"valid-despite-wall-jump\""),
+            store.getFields("{ntpOp:fwd-1:0}::STEP_A:output").getOrThrow()
         )
     }
 

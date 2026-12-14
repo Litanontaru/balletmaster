@@ -4,12 +4,14 @@ import org.dmg.balletmaster.BalletMaster
 import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.context.CallContextManager
 import org.dmg.balletmaster.store.InMemoryStore
+import org.dmg.balletmaster.store.Store
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 class ProcessSupervisorTest {
 
@@ -158,5 +160,48 @@ class ProcessSupervisorTest {
 
         assertFalse(failureResult.isSuccess)
         assertTrue(failureResult.isFailure)
+    }
+
+    @Test
+    fun `resolveState reads all referenced step statuses in one atomic getField call without loading payloads`() {
+        val delegate = InMemoryStore()
+        val getFieldCalls = AtomicInteger(0)
+        val getFieldsCalls = AtomicInteger(0)
+        val spyingStore = object : Store by delegate {
+            override fun getField(keys: Collection<String>, field: String): Result<Map<String, String?>> {
+                getFieldCalls.incrementAndGet()
+                return delegate.getField(keys, field)
+            }
+
+            override fun getFields(key: String): Result<Map<String, String>?> {
+                getFieldsCalls.incrementAndGet()
+                return delegate.getFields(key)
+            }
+        }
+
+        val callContextManager = CallContextManager()
+        val balletMaster = BalletMaster(spyingStore, callContextManager)
+        val supervisor = ProcessSupervisor(spyingStore)
+
+        balletMaster.defineStates<OrderSteps, OrderStatus>("batch-order", "1.0") {
+            state(OrderStatus.COMPLETED) { allOf(OrderSteps.CREATE_ORDER, OrderSteps.PAY_ORDER, OrderSteps.PACK_ORDER, OrderSteps.SHIP_ORDER) }
+            state(OrderStatus.IN_PROGRESS) { anyOf(OrderSteps.CREATE_ORDER, OrderSteps.PAY_ORDER) }
+            defaultState(OrderStatus.TODO)
+        }
+
+        callContextManager.store("batch-order", "ord-batch-1", isReplay = false, attempt = 0)
+        try {
+            balletMaster.start()
+                .step(OrderSteps.CREATE_ORDER).map { _, _ -> "heavy-payload-1" }.checkPoint()
+                .step(OrderSteps.PAY_ORDER).map { _, _ -> "heavy-payload-2" }.checkPoint()
+                .execute()
+        } finally {
+            callContextManager.clear()
+        }
+
+        val state = supervisor.resolveState<OrderSteps, OrderStatus>("batch-order", "ord-batch-1").getOrThrow()
+        assertEquals(OrderStatus.IN_PROGRESS, state)
+        assertEquals(1, getFieldCalls.get(), "Supervisor must read all 4 step statuses in a single atomic getField call")
+        assertEquals(0, getFieldsCalls.get(), "Supervisor must never load full step payloads")
     }
 }

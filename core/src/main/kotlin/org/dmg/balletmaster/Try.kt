@@ -1,6 +1,6 @@
 package org.dmg.balletmaster
 
-import org.dmg.balletmaster.store.Value
+import org.dmg.balletmaster.context.TechStatus
 import java.io.Serializable
 
 class Try<out T>(private val value: Any?) : Serializable {
@@ -28,7 +28,7 @@ class Try<out T>(private val value: Any?) : Serializable {
     fun <R> fold(
         onFailure: (exception: Throwable) -> R,
         onError: (exception: Throwable) -> R,
-        onState: (status: Value) -> R,
+        onState: (status: TechStatus) -> R,
         onSuccess: (value: T) -> R
     ): R = when (value) {
         is Failure -> onFailure(value.exception)
@@ -44,7 +44,7 @@ class Try<out T>(private val value: Any?) : Serializable {
         fun <T> success(value: T): Try<T> = Try(value)
         fun <T> failure(exception: Throwable): Try<T> = Try(Failure(exception))
         fun <T> error(exception: Throwable): Try<T> = Try(Error(exception))
-        fun <T> state(status: Value): Try<T> = Try(State(status))
+        fun <T> state(status: TechStatus): Try<T> = Try(State(status))
     }
 
     internal class Failure(val exception: Throwable) : Serializable {
@@ -59,7 +59,7 @@ class Try<out T>(private val value: Any?) : Serializable {
         override fun toString(): String = "Error($exception)"
     }
 
-    internal class State(val status: Value) : Serializable {
+    internal class State(val status: TechStatus) : Serializable {
         override fun equals(other: Any?): Boolean = other is State && status == other.status
         override fun hashCode(): Int = status.hashCode()
         override fun toString(): String = "State($status)"

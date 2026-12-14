@@ -125,9 +125,9 @@ class InvestigationEndToEndTest {
     fun endToEndDiagnosesStoreErrorFromRealCoreLogs() {
         val delegate = InMemoryStore()
         val failingStore = object : Store by delegate {
-            override fun set(key: String, value: Any?): Result<Boolean> =
+            override fun setFields(key: String, fields: Map<String, String>): Result<Boolean> =
                 if (key.endsWith(":output")) Result.failure(RuntimeException("redis connection reset"))
-                else delegate.set(key, value)
+                else delegate.setFields(key, fields)
         }
         val ccm = CallContextManager()
         val bm = BalletMaster(failingStore, ccm)
@@ -336,12 +336,12 @@ class InvestigationEndToEndTest {
             override fun nanoTime(): Long = nowNanos.get()
         }
         val slowOutputStore = object : Store by delegate {
-            override fun set(key: String, value: Any?): Result<Boolean> {
+            override fun setFields(key: String, fields: Map<String, String>): Result<Boolean> {
                 if (key.endsWith(":output")) {
                     nowMillis.addAndGet(55L)
                     nowNanos.addAndGet(55_000_000L)
                 }
-                return delegate.set(key, value)
+                return delegate.setFields(key, fields)
             }
         }
         val ccm = CallContextManager()

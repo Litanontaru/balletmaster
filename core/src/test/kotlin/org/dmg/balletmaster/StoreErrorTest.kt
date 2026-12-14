@@ -19,28 +19,42 @@ class StoreErrorTest {
 
     private class FailingStore(
         private val delegate: Store = InMemoryStore(),
-        private val failSetPair: (String, Pair<Any?, Any?>) -> Throwable? = { _, _ -> null },
-        private val failSetValue: (String, Any?) -> Throwable? = { _, _ -> null },
-        private val failGet: (String) -> Throwable? = { null },
-    ) : Store {
-        override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> =
-            failSetPair(key, valueChange)?.let(Result.Companion::failure) ?: delegate.set(key, valueChange)
+        private val failSet: (String, String?) -> Throwable? = { _, _ -> null },
+        private val failExists: (String) -> Throwable? = { null },
+        private val failSetIfAbsent: (String, Long) -> Throwable? = { _, _ -> null },
+        private val failCompareAndSetLong: (String, Long, Long?) -> Throwable? = { _, _, _ -> null },
+        private val failSetFields: (String, Map<String, String>) -> Throwable? = { _, _ -> null },
+        private val failGetFields: (String) -> Throwable? = { null },
+        private val failGetField: (Collection<String>, String) -> Throwable? = { _, _ -> null }
+    ) : Store by delegate {
+        override fun set(key: String, value: String?): Result<Boolean> =
+            failSet(key, value)?.let(Result.Companion::failure) ?: delegate.set(key, value)
 
-        override fun set(key: String, value: Any?): Result<Boolean> =
-            failSetValue(key, value)?.let(Result.Companion::failure) ?: delegate.set(key, value)
+        override fun exists(key: String): Result<Boolean> =
+            failExists(key)?.let(Result.Companion::failure) ?: delegate.exists(key)
 
-        override fun inc(key: String): Result<Boolean> =
-            delegate.inc(key)
+        override fun setIfAbsent(key: String, value: Long): Result<Boolean> =
+            failSetIfAbsent(key, value)?.let(Result.Companion::failure) ?: delegate.setIfAbsent(key, value)
 
-        override fun <T : Any> get(key: String): Result<T?> =
-            failGet(key)?.let(Result.Companion::failure) ?: delegate.get(key)
+        override fun compareAndSet(key: String, expected: Long, newValue: Long?): Result<Boolean> =
+            failCompareAndSetLong(key, expected, newValue)?.let(Result.Companion::failure)
+                ?: delegate.compareAndSet(key, expected, newValue)
+
+        override fun setFields(key: String, fields: Map<String, String>): Result<Boolean> =
+            failSetFields(key, fields)?.let(Result.Companion::failure) ?: delegate.setFields(key, fields)
+
+        override fun getFields(key: String): Result<Map<String, String>?> =
+            failGetFields(key)?.let(Result.Companion::failure) ?: delegate.getFields(key)
+
+        override fun getField(keys: Collection<String>, field: String): Result<Map<String, String?>> =
+            failGetField(keys, field)?.let(Result.Companion::failure) ?: delegate.getField(keys, field)
     }
 
     @Test
     fun storeFailureOnLockAcquireReturnsErrorImmediately() {
         val storeError = RuntimeException("redis connection refused")
         val store = FailingStore(
-            failSetPair = { key, _ -> if (key.endsWith(":timeout")) storeError else null }
+            failSetIfAbsent = { key, _ -> if (key.endsWith(":timeout")) storeError else null }
         )
         val callContextManager = CallContextManager()
         val balletMaster = BalletMaster(store, callContextManager)
@@ -72,7 +86,7 @@ class StoreErrorTest {
         val backingStore = InMemoryStore()
         val store = FailingStore(
             delegate = backingStore,
-            failSetValue = { key, _ -> if (key.endsWith(":input")) storeError else null }
+            failSet = { key, _ -> if (key.endsWith(":input")) storeError else null }
         )
         val callContextManager = CallContextManager()
         val balletMaster = BalletMaster(store, callContextManager)
@@ -94,15 +108,15 @@ class StoreErrorTest {
 
         assertTrue(result.isError)
         assertEquals(Try.error<String>(storeError), result)
-        assertNull(backingStore.get<Try<*>>("op:2:0::STEP_A:output").getOrThrow())
-        assertNull(backingStore.get<Try<*>>("op:2:0::STEP_B:output").getOrThrow())
+        assertNull(backingStore.getFields("{op:2:0}::STEP_A:output").getOrThrow())
+        assertNull(backingStore.getFields("{op:2:0}::STEP_B:output").getOrThrow())
     }
 
     @Test
     fun storeFailureOnIdempotencyGateReturnsError() {
         val storeError = RuntimeException("idempotency gate failed")
         val store = FailingStore(
-            failSetPair = { key, _ -> if (key.endsWith(":output")) storeError else null }
+            failExists = { key -> if (key.endsWith(":output")) storeError else null }
         )
         val callContextManager = CallContextManager()
         val balletMaster = BalletMaster(store, callContextManager)
@@ -127,7 +141,7 @@ class StoreErrorTest {
     fun storeFailureOnCheckPointReturnsError() {
         val storeError = RuntimeException("checkpoint write failed")
         val store = FailingStore(
-            failSetValue = { key, value -> if (key.endsWith(":output") && value != null) storeError else null }
+            failSetFields = { key, _ -> if (key.endsWith(":output")) storeError else null }
         )
         val callContextManager = CallContextManager()
         val balletMaster = BalletMaster(store, callContextManager)
@@ -156,7 +170,7 @@ class StoreErrorTest {
     fun storeFailureOnOriginalOutputDuringReplayReturnsErrorAndKeepsReplay() {
         val storeError = RuntimeException("replay read failed")
         val store = FailingStore(
-            failGet = { key -> if (key == "op:5:0::STEP_A:output") storeError else null }
+            failGetFields = { key -> if (key == "{op:5:0}::STEP_A:output") storeError else null }
         )
         val callContextManager = CallContextManager()
         val balletMaster = BalletMaster(store, callContextManager)
@@ -182,8 +196,8 @@ class StoreErrorTest {
     fun storeFailureOnTimeoutUnlockReturnsError() {
         val storeError = RuntimeException("unlock failed")
         val store = FailingStore(
-            failSetPair = { key, change ->
-                if (key.endsWith(":timeout") && change.second == null) storeError else null
+            failCompareAndSetLong = { key, _, newValue ->
+                if (key.endsWith(":timeout") && newValue == null) storeError else null
             }
         )
         val callContextManager = CallContextManager()
@@ -209,7 +223,7 @@ class StoreErrorTest {
     fun storeFailureOnIsDoneInsideGateReturnsErrorInsteadOfSkip() {
         val storeError = RuntimeException("isDone read failed")
         val store = FailingStore(
-            failGet = { key -> if (key.endsWith("STEP_A:output")) storeError else null }
+            failGetField = { keys, _ -> if (keys.any { it.endsWith("STEP_A:output") }) storeError else null }
         )
         val callContextManager = CallContextManager()
         val balletMaster = BalletMaster(store, callContextManager)

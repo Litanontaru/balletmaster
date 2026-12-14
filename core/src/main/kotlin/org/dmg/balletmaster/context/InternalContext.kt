@@ -3,6 +3,7 @@ package org.dmg.balletmaster.context
 import org.dmg.balletmaster.Context
 import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.Try
+import kotlin.reflect.KType
 
 interface InternalContext : Context {
     fun setStep(stepId: StepId)
@@ -14,12 +15,12 @@ interface InternalContext : Context {
     fun nanoTime(): Long
     fun leaseDeadlineNanos(): Long
 
-    //REPLAY
+    // REPLAY
 
-    fun <R : Any> originalOutput(): Result<Try<R>?>
+    fun <R : Any> originalOutput(resultType: KType): Result<Try<R>?>
     fun isReplay(): Boolean
     fun setPlay()
 
-    //MAIN
+    // MAIN
     fun <R : Any> execute(action: () -> Try<R>): Try<R>
 }

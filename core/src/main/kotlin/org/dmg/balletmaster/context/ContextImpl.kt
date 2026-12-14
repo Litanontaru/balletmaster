@@ -6,8 +6,11 @@ import org.dmg.balletmaster.Try
 import org.dmg.balletmaster.context.TechStatus.BLOCKED
 import org.dmg.balletmaster.context.TechStatus.NO_CALL
 import org.dmg.balletmaster.logging.ExecutionLog
+import org.dmg.balletmaster.store.JacksonPayloadCodec
+import org.dmg.balletmaster.store.PayloadCodec
 import org.dmg.balletmaster.store.Store
 import org.dmg.balletmaster.util.and
+import kotlin.reflect.KType
 
 internal class StoreAccessException(override val cause: Throwable) : RuntimeException(cause)
 
@@ -26,8 +29,9 @@ class ContextImpl internal constructor(
         off: () -> Unit,
         onSetSuffix: (Any) -> Unit = {},
         timeSource: TimeSource = SystemTimeSource,
-        lockWaitPolicy: LockWaitPolicy = LockWaitPolicy.DEFAULT
-    ) : this(store, ExecutionState(callProvider), off, onSetSuffix, timeSource, lockWaitPolicy)
+        lockWaitPolicy: LockWaitPolicy = LockWaitPolicy.DEFAULT,
+        payloadCodec: PayloadCodec = JacksonPayloadCodec()
+    ) : this(store, ExecutionState(callProvider), off, onSetSuffix, timeSource, lockWaitPolicy, payloadCodec)
 
     private constructor(
         store: Store,
@@ -35,8 +39,9 @@ class ContextImpl internal constructor(
         off: () -> Unit,
         onSetSuffix: (Any) -> Unit,
         timeSource: TimeSource,
-        lockWaitPolicy: LockWaitPolicy
-    ) : this(store, state, ExecutionLog(state), off, onSetSuffix, timeSource, lockWaitPolicy)
+        lockWaitPolicy: LockWaitPolicy,
+        payloadCodec: PayloadCodec
+    ) : this(store, state, ExecutionLog(state), off, onSetSuffix, timeSource, lockWaitPolicy, payloadCodec)
 
     private constructor(
         store: Store,
@@ -45,12 +50,21 @@ class ContextImpl internal constructor(
         off: () -> Unit,
         onSetSuffix: (Any) -> Unit,
         timeSource: TimeSource,
-        lockWaitPolicy: LockWaitPolicy
-    ) : this(state, log, StepStorage(store, state, log), StepLock(store, state, log, timeSource, lockWaitPolicy), off, onSetSuffix, timeSource)
+        lockWaitPolicy: LockWaitPolicy,
+        payloadCodec: PayloadCodec
+    ) : this(
+        state,
+        log,
+        StepStorage(store, state, log, payloadCodec),
+        StepLock(store, state, log, timeSource, lockWaitPolicy),
+        off,
+        onSetSuffix,
+        timeSource
+    )
 
     override val operationSuffix: Any get() = state.operationSuffix
 
-    override fun isDone(stepId: StepId): Boolean = storage.isDone(stepId)
+    override fun isDone(stepIds: Collection<StepId>): Boolean = storage.isDone(stepIds)
 
     override fun setStep(stepId: StepId) {
         state.beginStep(stepId)
@@ -74,7 +88,7 @@ class ContextImpl internal constructor(
 
     override fun leaseDeadlineNanos(): Long = checkNotNull(state.activeDeadlineNanos) { "No active lease deadline outside step execution" }
 
-    override fun <R : Any> originalOutput(): Result<Try<R>?> = storage.loadOriginalOutput()
+    override fun <R : Any> originalOutput(resultType: KType): Result<Try<R>?> = storage.loadOriginalOutput(resultType)
 
     override fun isReplay() = state.isReplay
 

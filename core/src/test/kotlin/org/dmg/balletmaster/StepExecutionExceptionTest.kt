@@ -90,13 +90,13 @@ class StepExecutionExceptionTest {
         assertEquals(originalError, caughtCause)
 
         // 4. Verify Store checkpoints
-        val step1Checkpoint = store.get<Try<String>>("orderOp:100:0::VALIDATE_ORDER:output").getOrThrow()
-        assertTrue(step1Checkpoint!!.isSuccess)
+        val step1Checkpoint = store.getFields("{orderOp:100:0}::VALIDATE_ORDER:output").getOrThrow()
+        assertEquals("SUCCESS", step1Checkpoint!!["status"])
 
-        val step2Checkpoint = store.get<Try<*>>("orderOp:100:0::CHARGE_CARD:output").getOrThrow()
-        assertTrue(step2Checkpoint!!.isFailure)
+        val step2Checkpoint = store.getFields("{orderOp:100:0}::CHARGE_CARD:output").getOrThrow()
+        assertEquals("FAILURE", step2Checkpoint!!["status"])
 
-        val step3Checkpoint = store.get<Try<*>>("orderOp:100:0::SEND_CONFIRMATION:output").getOrThrow()
+        val step3Checkpoint = store.getFields("{orderOp:100:0}::SEND_CONFIRMATION:output").getOrThrow()
         assertNull(step3Checkpoint)
     }
 
@@ -154,6 +154,6 @@ class StepExecutionExceptionTest {
             callContextManager.clear()
         }
 
-        assertNull(store.get<Try<*>>("orderOp:102:0::VALIDATE_ORDER:output").getOrThrow())
+        assertNull(store.getFields("{orderOp:102:0}::VALIDATE_ORDER:output").getOrThrow())
     }
 }

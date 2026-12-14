@@ -37,7 +37,7 @@ class ContextImplTest {
     fun staleOwnerDoesNotUnlockLockAcquiredByNewOwner() {
         val store = InMemoryStore()
         val call = CallContext("lockOp", "1", isReplay = false, attempt = 0)
-        val lockKey = "lockOp:1:0::STEP_A:timeout"
+        val lockKey = "{lockOp:1:0}::STEP_A:timeout"
         val timeSource = TestTimeSource(initialMillis = 10_000L)
 
         val staleContext = createContext(store, call, LeasePolicy.MIN_LEASE, timeSource = timeSource)
@@ -61,7 +61,7 @@ class ContextImplTest {
         staleThread.start()
 
         assertTrue(staleEntered.await(5, TimeUnit.SECONDS))
-        val staleLease = store.get<Long>(lockKey).getOrThrow()
+        val staleLease = store.getLong(lockKey).getOrThrow()
         assertNotNull(staleLease)
         assertEquals(10_000L + LeasePolicy.MIN_LEASE, staleLease)
 
@@ -78,7 +78,7 @@ class ContextImplTest {
         newThread.start()
 
         assertTrue(newAcquired.await(5, TimeUnit.SECONDS))
-        val newLease = store.get<Long>(lockKey).getOrThrow()
+        val newLease = store.getLong(lockKey).getOrThrow()
         assertNotNull(newLease)
         assertTrue(newLease!! > staleLease!!)
 
@@ -88,7 +88,7 @@ class ContextImplTest {
         assertTrue(staleResult.get().isSuccess)
 
         // The new owner's lock must remain intact in Store and continue blocking other workers
-        assertEquals(newLease, store.get<Long>(lockKey).getOrThrow())
+        assertEquals(newLease, store.getLong(lockKey).getOrThrow())
 
         val probeMillis = AtomicLong(timeSource.currentTimeMillis())
         val probeNanos = AtomicLong(timeSource.nanoTime())
@@ -109,14 +109,14 @@ class ContextImplTest {
         releaseNew.countDown()
         newThread.join(5000)
         assertTrue(newResult.get().isSuccess)
-        assertNull(store.get<Long>(lockKey).getOrThrow())
+        assertNull(store.getLong(lockKey).getOrThrow())
     }
 
     @Test
     fun releasesLeaseEvenWhenActionThrowsError() {
         val store = InMemoryStore()
         val call = CallContext("errOp", "1", isReplay = false, attempt = 0)
-        val lockKey = "errOp:1:0::STEP_A:timeout"
+        val lockKey = "{errOp:1:0}::STEP_A:timeout"
 
         val context = createContext(store, call, 5_000L)
 
@@ -126,7 +126,7 @@ class ContextImplTest {
             }
         }
         assertEquals("fatal step error", thrown.message)
-        assertNull(store.get<Long>(lockKey).getOrThrow())
+        assertNull(store.getLong(lockKey).getOrThrow())
 
         val nextContext = createContext(store, call, 5_000L)
         assertEquals(Try.success("ok"), nextContext.execute { Try.success("ok") })
@@ -136,25 +136,22 @@ class ContextImplTest {
     fun setLeaseAndLeaseUntilCalculationRejectInvalidAndOverflowingValuesBeforeStoreAccess() {
         val storeCalls = AtomicInteger(0)
         val spyStore = object : Store {
-            override fun <T : Any> get(key: String): Result<T?> {
-                storeCalls.incrementAndGet()
-                return Result.success(null)
-            }
-
-            override fun set(key: String, valueChange: Pair<Any?, Any?>): Result<Boolean> {
-                storeCalls.incrementAndGet()
-                return Result.success(true)
-            }
-
-            override fun set(key: String, value: Any?): Result<Boolean> {
-                storeCalls.incrementAndGet()
-                return Result.success(true)
-            }
-
-            override fun inc(key: String): Result<Boolean> {
-                storeCalls.incrementAndGet()
-                return Result.success(true)
-            }
+            override fun get(key: String): Result<String?> = storeCalls.incrementAndGet().let { Result.success(null) }
+            override fun set(key: String, value: String?): Result<Boolean> = storeCalls.incrementAndGet().let { Result.success(true) }
+            override fun exists(key: String): Result<Boolean> = storeCalls.incrementAndGet().let { Result.success(false) }
+            override fun compareAndSet(key: String, expected: String?, newValue: String?): Result<Boolean> =
+                storeCalls.incrementAndGet().let { Result.success(true) }
+            override fun getLong(key: String): Result<Long?> = storeCalls.incrementAndGet().let { Result.success(null) }
+            override fun setIfAbsent(key: String, value: Long): Result<Boolean> = storeCalls.incrementAndGet().let { Result.success(true) }
+            override fun setIfLessThan(key: String, threshold: Long, newValue: Long): Result<Boolean> =
+                storeCalls.incrementAndGet().let { Result.success(true) }
+            override fun compareAndSet(key: String, expected: Long, newValue: Long?): Result<Boolean> =
+                storeCalls.incrementAndGet().let { Result.success(true) }
+            override fun setFields(key: String, fields: Map<String, String>): Result<Boolean> =
+                storeCalls.incrementAndGet().let { Result.success(true) }
+            override fun getFields(key: String): Result<Map<String, String>?> = storeCalls.incrementAndGet().let { Result.success(null) }
+            override fun getField(keys: Collection<String>, field: String): Result<Map<String, String?>> =
+                storeCalls.incrementAndGet().let { Result.success(emptyMap()) }
         }
         val call = CallContext("validateOp", "1", isReplay = false, attempt = 0)
         val timeSource = TestTimeSource(initialMillis = 10_000L)
@@ -187,8 +184,8 @@ class ContextImplTest {
     fun tryLockWaitLoopUsesMonotonicTimeAndDoesNotHangOnBackwardWallClockJump() {
         val store = InMemoryStore()
         val call = CallContext("waitMonoOp", "1", isReplay = false, attempt = 0)
-        val lockKey = "waitMonoOp:1:0::STEP_A:timeout"
-        store.set(lockKey, 100_000L)
+        val lockKey = "{waitMonoOp:1:0}::STEP_A:timeout"
+        store.setIfAbsent(lockKey, 100_000L)
 
         val wallMillis = AtomicLong(10_000L)
         val monoNanos = AtomicLong(5_000_000_000L)

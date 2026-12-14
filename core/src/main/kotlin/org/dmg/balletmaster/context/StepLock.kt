@@ -5,7 +5,6 @@ import org.dmg.balletmaster.context.TechStatus.STALE
 import org.dmg.balletmaster.logging.ExecutionLog
 import org.dmg.balletmaster.logging.stateStatusOrNull
 import org.dmg.balletmaster.store.Store
-import org.dmg.balletmaster.store.lessThen
 
 internal data class AcquiredLease(
     val leaseUntil: Long,
@@ -58,7 +57,7 @@ internal class StepLock(
     }
 
     fun release(lockKey: String, expectedLeaseUntil: Long): Result<Boolean> = try {
-        log.storeFailure(store.set(lockKey, expectedLeaseUntil to null), "lock_unlock", lockKey)
+        log.storeFailure(store.compareAndSet(lockKey, expectedLeaseUntil, null), "lock_unlock", lockKey)
             .onSuccess { released -> log.lockUnlockOutcome(expectedLeaseUntil, released) }
     } catch (e: Exception) {
         Result.failure(e)
@@ -83,21 +82,21 @@ internal class StepLock(
         val nowNanos = timeSource.nanoTime()
         val leaseUntil = LeasePolicy.computeLeaseUntil(nowMillis, state.leaseMs)
         val acquired = AcquiredLease(leaseUntil, LeasePolicy.computeDeadlineNanos(nowNanos, state.leaseMs))
-        return tryLockStep(lockKey, null, acquired, "lock_acquire") {
+        return tryLockStep(store.setIfAbsent(lockKey, leaseUntil), lockKey, acquired, "lock_acquire") {
             log.lockAcquired(leaseUntil)
-        } ?: tryLockStep(lockKey, lessThen(nowMillis), acquired, "lock_steal") {
+        } ?: tryLockStep(store.setIfLessThan(lockKey, nowMillis, leaseUntil), lockKey, acquired, "lock_steal") {
             log.lockStolenExpired(leaseUntil)
         }
     }
 
     private inline fun tryLockStep(
+        attemptResult: Result<Boolean>,
         lockKey: String,
-        expected: Any?,
         acquired: AcquiredLease,
         storeOp: String,
         onAcquired: () -> Unit
     ): Result<AcquiredLease?>? =
-        log.storeFailure(store.set(lockKey, expected to acquired.leaseUntil), storeOp, lockKey)
+        log.storeFailure(attemptResult, storeOp, lockKey)
             .fold(
                 onSuccess = {
                     if (it) {

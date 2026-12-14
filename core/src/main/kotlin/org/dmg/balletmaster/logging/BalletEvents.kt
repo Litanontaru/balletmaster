@@ -33,7 +33,7 @@ internal fun <T> Result<T>.logStoreError(
     operationId: String,
     attempt: Int,
     suffix: Any,
-    stepId: StepId,
+    stepId: StepId?,
     storeOp: String,
     targetKey: String
 ): Result<T> = logStoreFailure(storeOp, targetKey) {

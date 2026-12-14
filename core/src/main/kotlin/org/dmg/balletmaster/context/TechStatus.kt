@@ -1,8 +1,6 @@
 package org.dmg.balletmaster.context
 
-import org.dmg.balletmaster.store.Value
-
-enum class TechStatus : Value {
+enum class TechStatus {
     SKIP,
     BLOCKED,
     STALE,

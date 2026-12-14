@@ -3,7 +3,7 @@ package org.dmg.balletmaster.logging
 import org.dmg.balletmaster.StepId
 import org.dmg.balletmaster.Try
 import org.dmg.balletmaster.context.CallContext
-import org.dmg.balletmaster.store.Value
+import org.dmg.balletmaster.context.TechStatus
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.slf4j.MDC
@@ -213,7 +213,7 @@ internal inline fun emitEvent(
 internal fun Try<*>.outcomeLabel(): String =
     fold({ "FAILURE" }, { "ERROR" }, { "STATE" }, { "SUCCESS" })
 
-internal fun Try<*>.stateStatusOrNull(): Value? =
+internal fun Try<*>.stateStatusOrNull(): TechStatus? =
     fold({ null }, { null }, { it }, { null })
 
 internal fun Logger.startDebugTimer(): Long? = startTimer { isDebugEnabled }
